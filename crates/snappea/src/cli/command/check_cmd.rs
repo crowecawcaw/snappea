@@ -418,6 +418,7 @@ pub(in crate::cli) fn run_check(
     };
     let SuiteState {
         failed,
+        unexpected_failures,
         incomplete,
         unsettled,
         mut scope,
@@ -643,6 +644,7 @@ pub(in crate::cli) fn run_check(
         &suite,
         &ctx,
         failed,
+        &unexpected_failures,
         &passed,
         lint_failed.is_some(),
         selected_tests.len() < all_tests.len(),
@@ -934,6 +936,8 @@ pub(in crate::cli) struct CaseContext<'a> {
 #[derive(Default)]
 pub(in crate::cli) struct SuiteState {
     pub(in crate::cli) failed: usize,
+    /// Test cases with no `expect-bug` that found a bug: possibly unmarked negative controls.
+    pub(in crate::cli) unexpected_failures: Vec<String>,
     pub(in crate::cli) incomplete: usize,
     /// Incomplete searches that did not settle either.
     pub(in crate::cli) unsettled: usize,
@@ -1003,6 +1007,9 @@ pub(in crate::cli) fn run_cases(
         }
         if expected.is_some() && !matched || expected.is_none() && case.bugs > 0 {
             st.failed += 1;
+            if expected.is_none() {
+                st.unexpected_failures.push(case.test_case.clone());
+            }
         } else if expected.is_none() && case.exhaustive_finished != Some(true) {
             st.incomplete += 1;
             st.unsettled += usize::from(verdict(&case) != Verdict::Settled);
@@ -1150,6 +1157,7 @@ pub(in crate::cli) fn mutation_phase(
     suite: &SuiteConfig,
     ctx: &CaseContext,
     failed: usize,
+    unexpected_failures: &[String],
     passed: &[(crate::sema::TestCase, Hits)],
     lint_failed: bool,
     partial_selection: bool,
@@ -1172,7 +1180,16 @@ pub(in crate::cli) fn mutation_phase(
         }
         _ if failed > 0 => {
             con.inner.out_line("Mutation testing skipped: a test case failed.");
-            json!({"skipped": "a test case failed"})
+            if !unexpected_failures.is_empty() {
+                let (names, found) = match unexpected_failures {
+                    [one] => (one.clone(), "found a bug. If it is"),
+                    many => (many.join(", "), "found bugs. If one is"),
+                };
+                con.inner.out_line(&format!(
+                    "  help: {names} {found} a negative control that should fail, put `// snappea: expect-bug \"<failure text>\"` before it; mutation testing then runs with the passing test cases. Otherwise fix the bug first."
+                ));
+            }
+            json!({"skipped": "a test case failed", "unexpected_failures": unexpected_failures})
         }
         // a test case that was not selected may be the one that detects a mutant
         Mutation::After(Some(_)) if partial_selection => {

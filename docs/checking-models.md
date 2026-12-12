@@ -425,6 +425,7 @@ Code coverage (raw): 4/4 states, 55/55 statements, 11/12 branches, 17/17 event h
 Code coverage (required after exemptions): 41/41 statements, 6/6 branches, 9/9 event handlers
 A clean required coverage gate with exemptions does not establish complete code or behavioral coverage.
 Mutation testing skipped: a test case failed.
+  help: tcCheckThenReserve found a bug. If it is a negative control that should fail, put `// snappea: expect-bug "<failure text>"` before it; mutation testing then runs with the passing test cases. Otherwise fix the bug first.
 1 of 2 test cases failed in 2.26s, peak memory 77 MB. Output: PCheckerOutput/
 ```
 
@@ -437,7 +438,9 @@ is, and 2 on any other error. `snappea <command> --help` lists the options.
 The output is the text above. With `--json` (or `--format json`, or
 `SNAPPEA_FORMAT=json`) it is JSON: per test case its result, schedules, bug report and `replay`
 command, coverage and driver limits (`driver`); then the coverage of all test cases
-with every uncovered entry, and the mutation testing results under `mutation`. The
+with every uncovered entry, and the mutation testing results under `mutation`. When a
+test case failed, `mutation` is skipped and `mutation.unexpected_failures` names the test
+cases without `expect-bug` that found a bug. The
 top-level `summary` says first what happened: `status` is `tests_failed`,
 `coverage_failed`, `mutation_failed` (undetected mutants),
 `mutation_incomplete` (mutants not tested, with `--strict` or in `check mutation`), `search_incomplete`

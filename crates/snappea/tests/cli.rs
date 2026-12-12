@@ -1216,6 +1216,7 @@ fn check_reports_mutants_no_test_case_detects() {
     assert_eq!(snappea(&mut h, &["check", "mutation", "coins.p", "--seed", "2", "--json"]), 1);
     let v: serde_json::Value = serde_json::from_str(&h.stdout).unwrap();
     assert_eq!(v["mutation"]["skipped"], "a test case failed");
+    assert_eq!(v["mutation"]["unexpected_failures"], serde_json::json!(["tcCoins"]));
     // skipped on request, and when a test case fails
     assert_eq!(snappea(&mut h, &["check", "counter.p", "--no-mutation", "--json"]), 0);
     let v: serde_json::Value = serde_json::from_str(&h.stdout).unwrap();
@@ -1223,6 +1224,12 @@ fn check_reports_mutants_no_test_case_detects() {
     assert_eq!(snappea(&mut h, &["check", "counter.p", "--no-mutation", "--mutation-timeout", "5s"]), 2);
     assert_eq!(snappea(&mut h, &["check", "coins.p", "--seed", "2", "--format", "text"]), 1);
     assert!(h.stdout.contains("Mutation testing skipped: a test case failed."), "{}", h.stdout);
+    // a negative control left unmarked blocks mutation testing: the hint names it and the fix
+    assert!(
+        h.stdout.contains("  help: tcCoins found a bug. If it is a negative control that should fail, put `// snappea: expect-bug \"<failure text>\"` before it"),
+        "{}",
+        h.stdout
+    );
 }
 
 /// A server whose crash handler bumps an epoch; the driver may crash it once.
