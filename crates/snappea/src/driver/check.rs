@@ -491,6 +491,8 @@ pub struct Replayed {
     pub bugs: usize,
     /// The bug's report, e.g. `Assertion Failed: model.p:8:1 six heads`.
     pub bug_report: Option<String>,
+    /// See [`crate::checker::engine::CheckResult::event_order`].
+    pub event_order: Vec<String>,
     /// Seconds the replay took.
     pub elapsed: f64,
 }
@@ -531,7 +533,7 @@ pub fn replay(
         );
         host.write(Stream::Out, &text, Some(Color::Yellow));
     }
-    Ok(Replayed { bugs: n, bug_report: res.report.bug_reports.first().cloned(), elapsed })
+    Ok(Replayed { bugs: n, bug_report: res.report.bug_reports.first().cloned(), event_order: res.event_order, elapsed })
 }
 
 /// `TestMethodInfo.GetTestMethod`: exact name, else the unique test case containing it.
@@ -964,6 +966,8 @@ pub struct CaseOutcome {
     /// The other specs hot when the first bug was found (see
     /// [`crate::checker::runtime::HotSpec`]).
     pub hot_specs: Vec<crate::checker::runtime::HotSpec>,
+    /// See [`crate::checker::engine::CheckResult::event_order`].
+    pub event_order: Vec<String>,
     /// The number of the first buggy schedule (0: found by the liveness analysis after an
     /// exhaustive search).
     pub first_bug_schedule: Option<usize>,
@@ -1199,6 +1203,7 @@ pub fn testing_process(host: &mut dyn Host, loaded: &Loaded, cfg: &CheckConfig) 
         elapsed: process_elapsed,
         schedule_file,
         hot_specs: res.report.bug_hot_specs.first().cloned().unwrap_or_default(),
+        event_order: res.event_order.clone(),
         first_bug_schedule: res.first_bug_schedule,
         collected_bugs: opts.collects_bugs(),
         more_bugs,

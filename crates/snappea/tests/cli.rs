@@ -2048,6 +2048,77 @@ fn a_liveness_failure_lists_every_hot_spec() {
     assert!(!h.stdout.contains("also hot"), "{}", h.stdout);
 }
 
+/// A client that retries a request three times; the server may answer only the third.
+const RETRIES: &str = "event eReq: int;\n\
+     event eResp;\n\
+     event eTry;\n\
+     spec Answered observes eReq, eResp {\n\
+       start cold state Idle { on eReq goto Waiting; }\n\
+       hot state Waiting { on eReq do {} on eResp goto Idle; }\n\
+     }\n\
+     machine Server {\n\
+       start state S {\n\
+         on eReq do (n: int) { if (n == 3 && $) { send this, eResp; } }\n\
+         ignore eResp;\n\
+       }\n\
+     }\n\
+     machine Client {\n\
+       var s: Server; var n: int;\n\
+       start state S {\n\
+         entry { s = new Server(); send this, eTry; }\n\
+         on eTry do { n = n + 1; send s, eReq, n; if (n < 3) { send this, eTry; } }\n\
+       }\n\
+     }\n\
+     test tc [main=Client]: assert Answered in { Client, Server };\n";
+
+#[test]
+fn a_liveness_failure_shows_the_event_order_the_spec_saw() {
+    let mut h = host();
+    h.add_file("retries.p", RETRIES);
+    let order = "      Events spec Answered saw since it was last in a cold state (event order only, not a cause):\n\
+        \x20       Client(1): eReq with payload (1) in 'Idle'\n\
+        \x20       -> hot state 'Waiting'\n\
+        \x20       Client(1): eReq with payload (2) in 'Waiting'\n\
+        \x20       Client(1): eReq with payload (3) in 'Waiting'\n\
+        \x20       last event any machine took: Server(2) took eReq with payload (3) in 'S'\n\
+        \x20       then no machine had work left; Answered is still in 'Waiting'\n";
+    let args = ["check", "retries.p", "--no-mutation", "--warn", "all"];
+    assert_eq!(snappea(&mut h, &args), 1, "{}", h.stdout);
+    assert!(
+        h.stdout.contains(&format!(
+            "      Answered detected liveness bug in hot state 'Waiting' at the end of program execution.\n{order}      Replay: "
+        )),
+        "{}",
+        h.stdout
+    );
+    assert_eq!(snappea(&mut h, &["replay", "PCheckerOutput/tc/bug.schedule", "retries.p"]), 1);
+    assert!(h.stdout.contains(order), "{}", h.stdout);
+    assert_eq!(snappea(&mut h, &["check", "retries.p", "--no-mutation", "--warn", "all", "--json"]), 1);
+    let v: serde_json::Value = serde_json::from_str(&h.stdout).unwrap();
+    let lines = v["test_cases"][0]["bug"]["event_order"].as_array().unwrap();
+    assert_eq!(lines.len(), 7, "{lines:?}");
+    // the report is the same whether the order was recorded or not
+    assert_eq!(
+        v["test_cases"][0]["bug"]["report"],
+        "Answered detected liveness bug in hot state 'Waiting' at the end of program execution."
+    );
+    // compat output is upstream's: no event order
+    assert_eq!(compat(&mut h, &["check", "retries.p", "-tc", "tc", "-s", "50"]), 1, "{}", h.stdout);
+    assert!(!h.stdout.contains("Events spec"), "{}", h.stdout);
+
+    // a deadlock names the order the first hot spec saw
+    let deadlock = RETRIES.replace("if (n < 3) { send this, eTry; }", "receive { case eResp: { } }");
+    h.add_file("retries.p", &deadlock);
+    assert_eq!(snappea(&mut h, &args), 1, "{}", h.stdout);
+    assert!(h.stdout.contains("Deadlock detected."), "{}", h.stdout);
+    assert!(
+        h.stdout
+            .contains("        then every machine was waiting to receive an event; Answered is still in 'Waiting'\n"),
+        "{}",
+        h.stdout
+    );
+}
+
 #[test]
 fn an_assertion_lists_hot_specs_as_context() {
     let mut h = host();

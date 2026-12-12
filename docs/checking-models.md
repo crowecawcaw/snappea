@@ -593,6 +593,27 @@ A bug's report says what failed. `snappea-compat` prints upstream's text instead
 
 The JSON result has the same text in each failed test case's `bug.report`.
 
+After a liveness bug or a deadlock, `snappea check` and `snappea replay` also list the
+events the failing spec saw since it was last in a cold state, in order, then the last
+event any machine took and how the run ended. For a deadlock, the spec is the first hot
+one. Repeats in a row collapse to one line with a count. The first line is kept and the
+latest ones are shown, so a finite retry budget running out appears in order. The list
+gives the order of events, not a cause:
+
+```
+Answered detected liveness bug in hot state 'Waiting' at the end of program execution.
+Events spec Answered saw since it was last in a cold state (event order only, not a cause):
+  Client(1): eReq with payload (1) in 'Idle'
+  -> hot state 'Waiting'
+  Client(1): eReq with payload (2) in 'Waiting'
+  Client(1): eReq with payload (3) in 'Waiting'
+  last event any machine took: Server(2) took eReq with payload (3) in 'S'
+  then no machine had work left; Answered is still in 'Waiting'
+```
+
+The JSON has the same lines in `bug.event_order` (and in each `more_bugs` entry, and in
+`snappea replay --json`). The full log stays in `bug.txt` and `snappea replay -v`.
+
 ### Several failures in one test case
 
 A test case often checks several specs. By default `snappea check` reports up to three

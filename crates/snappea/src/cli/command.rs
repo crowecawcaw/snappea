@@ -546,7 +546,7 @@ fn replay(args: &[String], host: &mut dyn Host) -> i32 {
             Some(report) => {
                 host.write(Stream::Out, "Reproduced the bug", Some(Color::Red));
                 host.out_line(&format!(" ({}):", duration(r.elapsed)));
-                for l in report.lines() {
+                for l in report.lines().chain(r.event_order.iter().map(String::as_str)) {
                     host.out_line(&format!("      {}", l));
                 }
                 if !cfg.verbose {
@@ -560,6 +560,7 @@ fn replay(args: &[String], host: &mut dyn Host) -> i32 {
             "schedule": file,
             "reproduced": r.bugs > 0,
             "bug": r.bug_report,
+            "event_order": r.event_order,
             "seconds": round_ms(r.elapsed),
         });
         Ok((if r.bugs > 0 { BUG } else { OK }, result))

@@ -472,6 +472,9 @@ pub(in crate::cli) fn case_json(case: &check::CaseOutcome, cfg: &CheckConfig, bo
             "replay": case.schedule_file.as_ref().map(|s| replay_command(s, cfg)),
             "also_hot": hot_specs_json(&case.hot_specs),
         });
+        if !case.event_order.is_empty() {
+            v["bug"]["event_order"] = json!(case.event_order);
+        }
         if case.collected_bugs {
             v["more_bugs"] = json!(case
                 .more_bugs
@@ -480,6 +483,7 @@ pub(in crate::cli) fn case_json(case: &check::CaseOutcome, cfg: &CheckConfig, bo
                     "report": m.bug.report,
                     "identity": m.bug.identity.as_ref().map(bug_identity_json),
                     "also_hot": hot_specs_json(&m.bug.hot_specs),
+                    "event_order": m.bug.event_order,
                     "schedule": m.schedule_file,
                     "trace": m.trace_file,
                     "replay": replay_command(&m.schedule_file, cfg),
@@ -648,6 +652,9 @@ pub(in crate::cli) fn print_case(host: &mut dyn Host, case: &check::CaseOutcome,
         }
     }
     for l in hot_spec_lines(case.bug_identity.as_ref(), &case.hot_specs) {
+        host.out_line(&format!("      {}", l));
+    }
+    for l in &case.event_order {
         host.out_line(&format!("      {}", l));
     }
     if let Some(schedule) = &case.schedule_file {

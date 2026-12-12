@@ -518,11 +518,21 @@ pub struct MoreBug {
     pub identity: Option<super::runtime::BugIdentity>,
     /// The other specs hot when it was found.
     pub hot_specs: Vec<super::runtime::HotSpec>,
+    /// See [`CheckResult::event_order`].
+    pub event_order: Vec<String>,
     /// Its `.schedule` file contents.
     pub schedule_trace: String,
     /// Its runtime log and report, as `readable_trace` is for the first bug (none with
     /// `verbose`).
     pub readable_trace: Option<String>,
+}
+
+/// What [`Checker::logged_replay`] produced.
+struct LoggedReplay {
+    log: Vec<String>,
+    json: Option<String>,
+    xml: Option<String>,
+    event_order: Vec<String>,
 }
 
 /// One recorded execution, retained only for opt-in visual inspection.
@@ -545,6 +555,9 @@ pub struct CheckResult {
     pub readable_trace: Option<String>,
     /// The reproducible schedule of the first buggy schedule (`.schedule` file).
     pub schedule_trace: Option<String>,
+    /// For a liveness or deadlock bug, what the failing spec saw since it last entered a
+    /// cold state (see [`super::runtime::Runtime::bug_event_order`]).
+    pub event_order: Vec<String>,
     /// The number of the first buggy schedule among those explored (0 when the bug was
     /// found by the liveness analysis after the search).
     pub first_bug_schedule: Option<usize>,
@@ -915,8 +928,7 @@ impl<'p> Checker<'p> {
         p.check_names(&machines, &events)
     }
 
-    /// Replays a buggy schedule with text (and optionally JSON) logging enabled; returns
-    /// the text log and the JSON trace.
+    /// Replays a buggy schedule with text (and optionally JSON) logging enabled.
     #[allow(clippy::too_many_arguments)]
     fn logged_replay(
         &self,
@@ -929,7 +941,7 @@ impl<'p> Checker<'p> {
         json: bool,
         xml: bool,
         time: Option<&crate::checker::time::TimeOptions>,
-    ) -> (Vec<String>, Option<String>, Option<String>) {
+    ) -> LoggedReplay {
         let mut strategy = ReplayStrategy::new(bug.trace.clone());
         strategy.stop_at = bug.bound_hit_at;
         let mut config = config.clone();
@@ -956,7 +968,12 @@ impl<'p> Checker<'p> {
             rt.check_hot_monitors_at_termination();
         }
         debug_assert_eq!(rt.bug, bug.bug, "replaying a buggy schedule must reproduce its bug");
-        (std::mem::take(&mut rt.log), rt.json.take().map(|j| j.to_json_text()), rt.xml.take().map(|x| x.finish()))
+        LoggedReplay {
+            log: std::mem::take(&mut rt.log),
+            json: rt.json.take().map(|j| j.to_json_text()),
+            xml: rt.xml.take().map(|x| x.finish()),
+            event_order: rt.bug_event_order().to_vec(),
+        }
     }
 
     /// Decides liveness for a finished exhaustive search from the record of its state
@@ -1398,6 +1415,10 @@ impl<'p> Checker<'p> {
                 if let Some(e) = rt.strategy.replay_error() {
                     result.replay_error = Some(e);
                 }
+                // a replay logs as it goes: no logged re-run records the event order
+                if is_replay && bug_found {
+                    result.event_order = rt.bug_event_order().to_vec();
+                }
                 let keep = match collect {
                     true => admitted.is_some(),
                     false => bug_found && !is_replay && result.schedule_trace.is_none(),
@@ -1571,7 +1592,7 @@ impl<'p> Checker<'p> {
             let config = run_config(opts);
             let mut retained_bytes = 0;
             for (number, outcome, steps, sample) in samples.into_iter().take(12) {
-                let (_, json, _) = self.logged_replay(
+                let LoggedReplay { json, .. } = self.logged_replay(
                     tc,
                     main.expect("checked main"),
                     module,
@@ -1606,7 +1627,7 @@ impl<'p> Checker<'p> {
         let main = main.expect("a test case with a buggy schedule has a main machine");
         let assignment = prog.test_case_assignment(tc);
         let config = run_config(opts);
-        let (log, json, xml) = self.logged_replay(
+        let LoggedReplay { log, json, xml, event_order } = self.logged_replay(
             tc,
             main,
             module,
@@ -1626,18 +1647,20 @@ impl<'p> Checker<'p> {
         }
         result.json_trace = json;
         result.xml_trace = xml;
+        result.event_order = event_order;
         if !config.logging {
             result.last_log = log;
         }
         more_bugs.sort_by_key(|(n, _)| *n);
         for (_, more) in more_bugs {
-            let (log, _, _) =
+            let LoggedReplay { log, event_order, .. } =
                 self.logged_replay(tc, main, module, assignment, &config, &more, false, false, time.as_ref());
             let readable_trace = (!opts.verbose).then(|| format!("{}\n{}", log.join("\n"), more.report_text));
             result.more_bugs.push(MoreBug {
                 report: more.bug.clone().unwrap_or_default(),
                 identity: more.identity.clone(),
                 hot_specs: more.hot_specs.clone(),
+                event_order,
                 schedule_trace: more.trace.to_text(),
                 readable_trace,
             });
