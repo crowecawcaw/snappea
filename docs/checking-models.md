@@ -960,6 +960,27 @@ because no test case reached the failing schedule within its schedules;
 schedules, so no test case can detect it as written. Some mutants cannot be detected by
 any test: `x < n` and `x <= n` behave the same if `x` never equals `n`.
 
+Undetected mutants that stop the same behavior are listed together. A behavior is a
+machine entering a state or handling an event in a state. After the search,
+`snappea check` runs each failing survivor briefly with coverage on, next to the
+unchanged model on the same seeds. When several survivors never do something that the
+unchanged model always does, they form a group, such as removing a read request,
+dropping the page fetch and emptying the reply handler, which all stop
+`Reader entered 'Done'`. The group shows under one representative, the member that
+stops the fewest behaviors:
+
+```
+error[undetected-mutant]: tree.p:27: Reader.Reading, on ePage: the test cases still pass with this change: removed the whole body (2 statements)
+  note: 4 more undetected changes stop the same behavior, which the unchanged model's schedules of tcRead show and theirs never do: Reader entered 'Done'
+      tree.p:11  Store.Serving, on eRead: removed `send r, eReadResp, 1;`
+      ...
+  help: one check may cover the group: make a spec or test case require that Reader entered 'Done'
+```
+
+The evidence is sampled schedules, not proof. A survivor that stops nothing, or
+nothing another survivor stops, is listed on its own. Grouping is skipped when the
+time limit was reached, since under-searched mutants are not survivors.
+
 Forcing an `if` into an empty branch and removing that `if` produce the same mutant
 program. Both source changes remain visible. When both request the same search, the
 runner can use the completed turn for either.
@@ -1114,8 +1135,11 @@ detected nor undetected. Mutation testing is skipped when a test case fails: fix
 first. Undetected mutants fail the check (exit 1) unless `--warn mutation` is given;
 untested ones fail only `--deny mutation`, `snappea check mutation` and `--strict`. The JSON result has every undetected mutant under `mutation.undetected`, with
 its `file`, `line`, `context`, `mutation`, `change`, `test_cases`, `schedules`,
-`search_complete`, `changes_a_value`, `unchecked_variable` and, for a coarse mutant, the undetected mutants inside it
-(`undetected_inside`); `undetected_inside_undetected` counts those. `unreached` counts
+`search_complete`, `changes_a_value`, `unchecked_variable`, `group` (an index into
+`survivor_groups`, or null) and, for a coarse mutant, the undetected mutants inside it
+(`undetected_inside`); `undetected_inside_undetected` counts those. `survivor_groups`
+lists each group's `missing` behaviors, `test_cases` and `members` (the representative
+first). `unreached` counts
 the mutants of code no passing test case ran and `unreached_code` lists where they are;
 `complete` is false when a mutant of the code that ran has no verdict.
 

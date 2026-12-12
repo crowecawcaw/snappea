@@ -1232,6 +1232,73 @@ fn check_reports_mutants_no_test_case_detects() {
     );
 }
 
+/// A reader whose read and page fetch no spec requires to complete.
+const TREE_READER: &str = "event eRead: Reader;\n\
+     event eReadResp: int;\n\
+     event eFetch: Reader;\n\
+     event ePage: int;\n\
+     event eStarted;\n\
+     spec Started observes eStarted {\n\
+       start state S { on eStarted do {} }\n\
+     }\n\
+     machine Store {\n\
+       start state Serving {\n\
+         on eRead do (r: Reader) { send r, eReadResp, 1; }\n\
+         on eFetch do (r: Reader) { send r, ePage, 7; }\n\
+       }\n\
+     }\n\
+     machine Reader {\n\
+       var store: Store; var page: int;\n\
+       start state Init {\n\
+         entry {\n\
+           store = new Store();\n\
+           announce eStarted;\n\
+           send store, eRead, this;\n\
+           goto Reading;\n\
+         }\n\
+       }\n\
+       state Reading {\n\
+         on eReadResp do (n: int) { send store, eFetch, this; }\n\
+         on ePage do (p: int) { page = p; goto Done; }\n\
+       }\n\
+       state Done { }\n\
+     }\n\
+     machine Main { start state S { entry { new Reader(); } } }\n\
+     test tcRead [main=Main]: assert Started in { Main, Reader, Store };\n";
+
+#[test]
+fn survivors_that_stop_the_same_behavior_are_reported_together() {
+    let mut h = host();
+    h.add_file("tree.p", TREE_READER);
+    let args = ["check", "mutation", "tree.p", "--warn", "lint", "--format", "text"];
+    assert_eq!(snappea(&mut h, &args), 1, "{}", h.stdout);
+    // the change closest to the missing behavior stands for the group: one error line
+    assert_eq!(h.stdout.matches("error[undetected-mutant]: ").count(), 1, "{}", h.stdout);
+    assert!(
+        h.stdout.contains("error[undetected-mutant]: tree.p:27: Reader.Reading, on ePage: the test cases still pass with this change: removed the whole body (2 statements)\n  note: 4 more undetected changes stop the same behavior, which the unchanged model's schedules of tcRead show and theirs never do: Reader entered 'Done'\n      tree.p:11  Store.Serving, on eRead: removed `send r, eReadResp, 1;`\n"),
+        "{}",
+        h.stdout
+    );
+    assert!(
+        h.stdout.contains(
+            "  help: one check may cover the group: make a spec or test case require that Reader entered 'Done'\n"
+        ),
+        "{}",
+        h.stdout
+    );
+    // JSON keeps every survivor, each naming its group
+    assert_eq!(snappea(&mut h, &["check", "mutation", "tree.p", "--warn", "lint", "--json"]), 1);
+    let v: serde_json::Value = serde_json::from_str(&h.stdout).unwrap();
+    let groups = v["mutation"]["survivor_groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "{groups:?}");
+    assert_eq!(groups[0]["missing"][0], "Reader entered 'Done'");
+    assert_eq!(groups[0]["test_cases"], serde_json::json!(["tcRead"]));
+    assert_eq!(groups[0]["members"].as_array().unwrap().len(), 5);
+    let undetected = v["mutation"]["undetected"].as_array().unwrap();
+    assert_eq!(undetected.len(), 5);
+    assert!(undetected.iter().all(|u| u["group"] == 0), "{undetected:?}");
+}
+
 /// A server whose crash handler bumps an epoch; the driver may crash it once.
 const OPTIONAL_CRASH: &str = "event eCrash;\n\
      event eReq: machine;\n\
