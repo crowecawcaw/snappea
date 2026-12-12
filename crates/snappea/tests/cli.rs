@@ -1216,6 +1216,7 @@ fn check_reports_mutants_no_test_case_detects() {
     assert_eq!(snappea(&mut h, &["check", "mutation", "coins.p", "--seed", "2", "--json"]), 1);
     let v: serde_json::Value = serde_json::from_str(&h.stdout).unwrap();
     assert_eq!(v["mutation"]["skipped"], "a test case failed");
+    assert_eq!(v["mutation"]["unexpected_failures"], serde_json::json!(["tcCoins"]));
     // skipped on request, and when a test case fails
     assert_eq!(snappea(&mut h, &["check", "counter.p", "--no-mutation", "--json"]), 0);
     let v: serde_json::Value = serde_json::from_str(&h.stdout).unwrap();
@@ -1223,6 +1224,79 @@ fn check_reports_mutants_no_test_case_detects() {
     assert_eq!(snappea(&mut h, &["check", "counter.p", "--no-mutation", "--mutation-timeout", "5s"]), 2);
     assert_eq!(snappea(&mut h, &["check", "coins.p", "--seed", "2", "--format", "text"]), 1);
     assert!(h.stdout.contains("Mutation testing skipped: a test case failed."), "{}", h.stdout);
+    // a negative control left unmarked blocks mutation testing: the hint names it and the fix
+    assert!(
+        h.stdout.contains("  help: tcCoins found a bug. If it is a negative control that should fail, put `// snappea: expect-bug \"<failure text>\"` before it"),
+        "{}",
+        h.stdout
+    );
+}
+
+/// A reader whose read and page fetch no spec requires to complete.
+const TREE_READER: &str = "event eRead: Reader;\n\
+     event eReadResp: int;\n\
+     event eFetch: Reader;\n\
+     event ePage: int;\n\
+     event eStarted;\n\
+     spec Started observes eStarted {\n\
+       start state S { on eStarted do {} }\n\
+     }\n\
+     machine Store {\n\
+       start state Serving {\n\
+         on eRead do (r: Reader) { send r, eReadResp, 1; }\n\
+         on eFetch do (r: Reader) { send r, ePage, 7; }\n\
+       }\n\
+     }\n\
+     machine Reader {\n\
+       var store: Store; var page: int;\n\
+       start state Init {\n\
+         entry {\n\
+           store = new Store();\n\
+           announce eStarted;\n\
+           send store, eRead, this;\n\
+           goto Reading;\n\
+         }\n\
+       }\n\
+       state Reading {\n\
+         on eReadResp do (n: int) { send store, eFetch, this; }\n\
+         on ePage do (p: int) { page = p; goto Done; }\n\
+       }\n\
+       state Done { }\n\
+     }\n\
+     machine Main { start state S { entry { new Reader(); } } }\n\
+     test tcRead [main=Main]: assert Started in { Main, Reader, Store };\n";
+
+#[test]
+fn survivors_that_stop_the_same_behavior_are_reported_together() {
+    let mut h = host();
+    h.add_file("tree.p", TREE_READER);
+    let args = ["check", "mutation", "tree.p", "--warn", "lint", "--format", "text"];
+    assert_eq!(snappea(&mut h, &args), 1, "{}", h.stdout);
+    // the change closest to the missing behavior stands for the group: one error line
+    assert_eq!(h.stdout.matches("error[undetected-mutant]: ").count(), 1, "{}", h.stdout);
+    assert!(
+        h.stdout.contains("error[undetected-mutant]: tree.p:27: Reader.Reading, on ePage: the test cases still pass with this change: removed the whole body (2 statements)\n  note: 4 more undetected changes stop the same behavior, which the unchanged model's schedules of tcRead show and theirs never do: Reader entered 'Done'\n      tree.p:11  Store.Serving, on eRead: removed `send r, eReadResp, 1;`\n"),
+        "{}",
+        h.stdout
+    );
+    assert!(
+        h.stdout.contains(
+            "  help: one check may cover the group: make a spec or test case require that Reader entered 'Done'\n"
+        ),
+        "{}",
+        h.stdout
+    );
+    // JSON keeps every survivor, each naming its group
+    assert_eq!(snappea(&mut h, &["check", "mutation", "tree.p", "--warn", "lint", "--json"]), 1);
+    let v: serde_json::Value = serde_json::from_str(&h.stdout).unwrap();
+    let groups = v["mutation"]["survivor_groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "{groups:?}");
+    assert_eq!(groups[0]["missing"][0], "Reader entered 'Done'");
+    assert_eq!(groups[0]["test_cases"], serde_json::json!(["tcRead"]));
+    assert_eq!(groups[0]["members"].as_array().unwrap().len(), 5);
+    let undetected = v["mutation"]["undetected"].as_array().unwrap();
+    assert_eq!(undetected.len(), 5);
+    assert!(undetected.iter().all(|u| u["group"] == 0), "{undetected:?}");
 }
 
 /// A server whose crash handler bumps an epoch; the driver may crash it once.
@@ -2039,6 +2113,77 @@ fn a_liveness_failure_lists_every_hot_spec() {
     // compat output is upstream's: no hot specs
     assert_eq!(compat(&mut h, &["check", "two.p", "-tc", "tcBoth", "-s", "5"]), 1, "{}", h.stdout);
     assert!(!h.stdout.contains("also hot"), "{}", h.stdout);
+}
+
+/// A client that retries a request three times; the server may answer only the third.
+const RETRIES: &str = "event eReq: int;\n\
+     event eResp;\n\
+     event eTry;\n\
+     spec Answered observes eReq, eResp {\n\
+       start cold state Idle { on eReq goto Waiting; }\n\
+       hot state Waiting { on eReq do {} on eResp goto Idle; }\n\
+     }\n\
+     machine Server {\n\
+       start state S {\n\
+         on eReq do (n: int) { if (n == 3 && $) { send this, eResp; } }\n\
+         ignore eResp;\n\
+       }\n\
+     }\n\
+     machine Client {\n\
+       var s: Server; var n: int;\n\
+       start state S {\n\
+         entry { s = new Server(); send this, eTry; }\n\
+         on eTry do { n = n + 1; send s, eReq, n; if (n < 3) { send this, eTry; } }\n\
+       }\n\
+     }\n\
+     test tc [main=Client]: assert Answered in { Client, Server };\n";
+
+#[test]
+fn a_liveness_failure_shows_the_event_order_the_spec_saw() {
+    let mut h = host();
+    h.add_file("retries.p", RETRIES);
+    let order = "      Events spec Answered saw since it was last in a cold state (event order only, not a cause):\n\
+        \x20       Client(1): eReq with payload (1) in 'Idle'\n\
+        \x20       -> hot state 'Waiting'\n\
+        \x20       Client(1): eReq with payload (2) in 'Waiting'\n\
+        \x20       Client(1): eReq with payload (3) in 'Waiting'\n\
+        \x20       last event any machine took: Server(2) took eReq with payload (3) in 'S'\n\
+        \x20       then no machine had work left; Answered is still in 'Waiting'\n";
+    let args = ["check", "retries.p", "--no-mutation", "--warn", "all"];
+    assert_eq!(snappea(&mut h, &args), 1, "{}", h.stdout);
+    assert!(
+        h.stdout.contains(&format!(
+            "      Answered detected liveness bug in hot state 'Waiting' at the end of program execution.\n{order}      Replay: "
+        )),
+        "{}",
+        h.stdout
+    );
+    assert_eq!(snappea(&mut h, &["replay", "PCheckerOutput/tc/bug.schedule", "retries.p"]), 1);
+    assert!(h.stdout.contains(order), "{}", h.stdout);
+    assert_eq!(snappea(&mut h, &["check", "retries.p", "--no-mutation", "--warn", "all", "--json"]), 1);
+    let v: serde_json::Value = serde_json::from_str(&h.stdout).unwrap();
+    let lines = v["test_cases"][0]["bug"]["event_order"].as_array().unwrap();
+    assert_eq!(lines.len(), 7, "{lines:?}");
+    // the report is the same whether the order was recorded or not
+    assert_eq!(
+        v["test_cases"][0]["bug"]["report"],
+        "Answered detected liveness bug in hot state 'Waiting' at the end of program execution."
+    );
+    // compat output is upstream's: no event order
+    assert_eq!(compat(&mut h, &["check", "retries.p", "-tc", "tc", "-s", "50"]), 1, "{}", h.stdout);
+    assert!(!h.stdout.contains("Events spec"), "{}", h.stdout);
+
+    // a deadlock names the order the first hot spec saw
+    let deadlock = RETRIES.replace("if (n < 3) { send this, eTry; }", "receive { case eResp: { } }");
+    h.add_file("retries.p", &deadlock);
+    assert_eq!(snappea(&mut h, &args), 1, "{}", h.stdout);
+    assert!(h.stdout.contains("Deadlock detected."), "{}", h.stdout);
+    assert!(
+        h.stdout
+            .contains("        then every machine was waiting to receive an event; Answered is still in 'Waiting'\n"),
+        "{}",
+        h.stdout
+    );
 }
 
 #[test]

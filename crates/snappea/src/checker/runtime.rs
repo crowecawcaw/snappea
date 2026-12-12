@@ -554,6 +554,34 @@ pub struct HotSpec {
     pub kind: &'static str,
 }
 
+/// What a spec monitor saw since it last entered a cold state, in order: recorded only
+/// in logged replays with [`Config::snappea_reports`], for the event order of a liveness
+/// failure (see [`Runtime::bug_event_order`]).
+#[derive(Debug, Clone, Default)]
+struct PendingOrder {
+    /// Each line and how many times in a row it happened.
+    lines: Vec<(String, usize)>,
+    /// Lines dropped after the first to keep [`PendingOrder::MAX_LINES`].
+    dropped: usize,
+}
+
+impl PendingOrder {
+    const MAX_LINES: usize = 24;
+
+    fn push(&mut self, line: String) {
+        if let Some((_, n)) = self.lines.last_mut().filter(|(l, _)| *l == line) {
+            *n += 1;
+            return;
+        }
+        if self.lines.len() == Self::MAX_LINES {
+            // the first line is when the obligation began; the latest lines are the end
+            self.lines.remove(1);
+            self.dropped += 1;
+        }
+        self.lines.push((line, 1));
+    }
+}
+
 /// A .NET-style exception raised by P code.
 #[derive(Debug, Clone)]
 pub struct Exception {
@@ -779,6 +807,12 @@ pub struct Runtime<'p> {
     pub(crate) bug_identity: Option<BugIdentity>,
     /// With [`Config::snappea_reports`]: the other specs hot when the bug was reported.
     pub(crate) bug_hot_specs: Option<Vec<HotSpec>>,
+    /// Per spec monitor (see [`PendingOrder`]); empty unless recording.
+    pending_order: Vec<PendingOrder>,
+    /// The last event a machine took from its inbox, while recording [`PendingOrder`].
+    last_dequeue: Option<String>,
+    /// See [`Runtime::bug_event_order`].
+    bug_event_order: Option<Vec<String>>,
     /// See [`Setup::java_semantics`].
     pub(crate) java: Option<&'p JavaFormatter<'p>>,
     next_op_id: u64,
@@ -896,6 +930,9 @@ impl<'p> Runtime<'p> {
             failure: None,
             bug_identity: None,
             bug_hot_specs: None,
+            pending_order: Vec::new(),
+            last_dequeue: None,
+            bug_event_order: None,
             java: java_semantics,
             next_op_id: 0,
             format_buf: String::new(),
@@ -1130,6 +1167,67 @@ impl<'p> Runtime<'p> {
         self.bug_hot_specs.as_deref().unwrap_or_default()
     }
 
+    /// Whether this run records [`PendingOrder`]: only the logged replay of a bug, so
+    /// exploration pays nothing for it.
+    fn records_order(&self) -> bool {
+        self.logging && self.config.snappea_reports
+    }
+
+    /// Adds `line` to what spec monitor `mon` saw (see [`PendingOrder`]).
+    fn record_order(&mut self, mon: usize, line: impl FnOnce(&Self) -> String) {
+        if !self.records_order() {
+            return;
+        }
+        let line = line(self);
+        if self.pending_order.len() <= mon {
+            self.pending_order.resize_with(mon + 1, PendingOrder::default);
+        }
+        self.pending_order[mon].push(line);
+    }
+
+    /// Notes, for the liveness or deadlock bug about to be reported, what spec monitor
+    /// `mon` saw since it last entered a cold state and what ran last. Only the first call
+    /// counts.
+    fn note_event_order(&mut self, mon: usize, end: &str) {
+        if !self.records_order() || self.bug.is_some() || self.bug_event_order.is_some() {
+            return;
+        }
+        let order = self.pending_order.get(mon).cloned().unwrap_or_default();
+        let spec = &self.prog.machine(self.monitors[mon].decl).name;
+        let mut lines = vec![format!(
+            "Events spec {} saw since it was last in a cold state (event order only, not a cause):",
+            spec
+        )];
+        if order.lines.is_empty() {
+            lines.push(format!("  (nothing: {} has not left its state)", spec));
+        }
+        for (k, (line, n)) in order.lines.iter().enumerate() {
+            if k == 1 && order.dropped > 0 {
+                lines.push(format!(
+                    "  ... {} earlier line{}",
+                    order.dropped,
+                    if order.dropped == 1 { "" } else { "s" }
+                ));
+            }
+            match n {
+                1 => lines.push(format!("  {}", line)),
+                n => lines.push(format!("  {} (x{})", line, n)),
+            }
+        }
+        if let Some(d) = &self.last_dequeue {
+            lines.push(format!("  last event any machine took: {}", d));
+        }
+        lines.push(format!("  then {}; {} is still in '{}'", end, spec, self.state_name(self.monitors[mon].state)));
+        self.bug_event_order = Some(lines);
+    }
+
+    /// For a liveness or deadlock bug in a logged replay with
+    /// [`Config::snappea_reports`]: the events the failing spec saw since it last entered a
+    /// cold state, then what ran last. Empty otherwise.
+    pub fn bug_event_order(&self) -> &[String] {
+        self.bug_event_order.as_deref().unwrap_or_default()
+    }
+
     /// `OperationScheduler.NotifyAssertionFailure`.
     pub fn report_bug(&mut self, text: String) -> Stop {
         if self.bug.is_none() {
@@ -1331,6 +1429,7 @@ impl<'p> Runtime<'p> {
                     );
                     // another spec hot as long would fail next: the same bug
                     self.note_hot_specs(Some(i), &|rt, j| rt.monitors[j].temperature >= threshold);
+                    self.note_event_order(i, "it stayed hot past the liveness threshold");
                     return Err(self.report_bug(msg));
                 }
             }
@@ -1380,6 +1479,7 @@ impl<'p> Runtime<'p> {
         self.note_hot_specs(Some(i), &|rt, j| {
             rt.liveness_monitor(&rt.monitors[j]) && rt.monitors[j].cold_at <= cycle.start
         });
+        self.note_event_order(i, "the schedule returned to an earlier state");
         Err(self.report_bug(msg))
     }
 
@@ -1643,6 +1743,11 @@ impl<'p> Runtime<'p> {
         }
         // nothing runs after a deadlock: every hot spec stays hot
         self.note_hot_specs(None, &|_, _| true);
+        if let Some(i) = (0..self.monitors.len())
+            .find(|&i| !self.prog.machine(self.monitors[i].decl).is_scenario() && self.monitor_hot_state(i).is_some())
+        {
+            self.note_event_order(i, "every machine was waiting to receive an event");
+        }
         if self.config.snappea_reports {
             // the promise the deadlock breaks, which does not depend on creation order
             let hot: Vec<String> = (0..self.monitors.len())
@@ -1955,6 +2060,7 @@ impl<'p> Runtime<'p> {
                     self.identify_bug("liveness", Actor::Monitor(i), Some(self.prog.state(s).span));
                     // every spec hot at the end is violated too
                     self.note_hot_specs(Some(i), &|_, _| true);
+                    self.note_event_order(i, "no machine had work left");
                     let _ = self.report_bug(msg);
                     return;
                 }
@@ -2176,6 +2282,9 @@ impl<'p> Runtime<'p> {
                 self.log(|_| {
                     format!("<ReceiveLog> '{}' dequeued event '{}' and unblocked in state '{}'.", name, ev, state)
                 });
+                if self.records_order() {
+                    self.last_dequeue = Some(format!("{} received {} in '{}'", name, clip(&ev), state));
+                }
                 if self.json_enabled() {
                     let (payload, key) = self.jpayload(&e);
                     let d = Details {
@@ -2403,6 +2512,9 @@ impl<'p> Runtime<'p> {
                     let ev =
                         if self.logging || self.json_enabled() { self.event_with_payload(&e) } else { String::new() };
                     self.log(|_| format!("<DequeueLog> '{}' dequeued event '{}' in state '{}'.", name, ev, state));
+                    if self.records_order() {
+                        self.last_dequeue = Some(format!("{} took {} in '{}'", name, clip(&ev), state));
+                    }
                     if self.json_enabled() {
                         let (payload, key) = self.jpayload(&e);
                         let d = Details {
@@ -3138,9 +3250,16 @@ impl<'p> Runtime<'p> {
             self.monitor_exit_state(mon, with, e)?;
         }
         self.monitors[mon].state = Some(target);
-        if self.prog.state(target).temperature == Temperature::Cold {
-            self.monitors[mon].temperature = 0;
-            self.monitors[mon].cold_at = self.trace.steps.len();
+        match self.prog.state(target).temperature {
+            Temperature::Cold => {
+                self.monitors[mon].temperature = 0;
+                self.monitors[mon].cold_at = self.trace.steps.len();
+                if let Some(o) = self.pending_order.get_mut(mon) {
+                    *o = PendingOrder::default();
+                }
+            }
+            Temperature::Hot => self.record_order(mon, |rt| format!("-> hot state '{}'", rt.prog.state(target).name)),
+            _ => self.record_order(mon, |rt| format!("-> state '{}'", rt.prog.state(target).name)),
         }
         self.monitor_enter_state(mon, e)
     }
@@ -3177,6 +3296,10 @@ impl<'p> Runtime<'p> {
                 w.truncated = true;
             }
         }
+        self.record_order(mon, |rt| {
+            let from = sender_idx.map_or("external", |i| &rt.machines[i].name);
+            format!("{}: {} in '{}'", from, clip(&rt.event_with_payload(&e)), rt.state_name(rt.monitors[mon].state))
+        });
         let sender: Option<Rc<str>> = sender_idx.map(|i| self.machines[i].name.clone());
         self.cov_monitor_process(mon, e.id, sender_idx);
         self.log(|rt| {
@@ -3670,4 +3793,34 @@ pub fn receive_wait_set(prog: &Program, cases: &[ReceiveCase]) -> Vec<EventId> {
         wait.push(prog.halt_event);
     }
     wait
+}
+
+/// `text`, cut to a line's worth for the event order of a liveness report.
+fn clip(text: &str) -> String {
+    const MAX: usize = 120;
+    match text.char_indices().nth(MAX) {
+        Some((at, _)) => format!("{}...", &text[..at]),
+        None => text.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PendingOrder;
+
+    #[test]
+    fn pending_order_counts_repeats_and_keeps_the_first_and_latest_lines() {
+        let mut o = PendingOrder::default();
+        o.push("-> hot state 'Waiting'".into());
+        o.push("retry".into());
+        o.push("retry".into());
+        assert_eq!(o.lines, [("-> hot state 'Waiting'".to_string(), 1), ("retry".to_string(), 2)]);
+        for k in 0..PendingOrder::MAX_LINES + 3 {
+            o.push(format!("tick {k}"));
+        }
+        assert_eq!(o.lines.len(), PendingOrder::MAX_LINES);
+        assert_eq!(o.lines[0].0, "-> hot state 'Waiting'");
+        assert_eq!(o.lines.last().unwrap().0, format!("tick {}", PendingOrder::MAX_LINES + 2));
+        assert_eq!(o.dropped, 5);
+    }
 }

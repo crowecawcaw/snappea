@@ -425,6 +425,7 @@ Code coverage (raw): 4/4 states, 55/55 statements, 11/12 branches, 17/17 event h
 Code coverage (required after exemptions): 41/41 statements, 6/6 branches, 9/9 event handlers
 A clean required coverage gate with exemptions does not establish complete code or behavioral coverage.
 Mutation testing skipped: a test case failed.
+  help: tcCheckThenReserve found a bug. If it is a negative control that should fail, put `// snappea: expect-bug "<failure text>"` before it; mutation testing then runs with the passing test cases. Otherwise fix the bug first.
 1 of 2 test cases failed in 2.26s, peak memory 77 MB. Output: PCheckerOutput/
 ```
 
@@ -437,7 +438,9 @@ is, and 2 on any other error. `snappea <command> --help` lists the options.
 The output is the text above. With `--json` (or `--format json`, or
 `SNAPPEA_FORMAT=json`) it is JSON: per test case its result, schedules, bug report and `replay`
 command, coverage and driver limits (`driver`); then the coverage of all test cases
-with every uncovered entry, and the mutation testing results under `mutation`. The
+with every uncovered entry, and the mutation testing results under `mutation`. When a
+test case failed, `mutation` is skipped and `mutation.unexpected_failures` names the test
+cases without `expect-bug` that found a bug. The
 top-level `summary` says first what happened: `status` is `tests_failed`,
 `coverage_failed`, `mutation_failed` (undetected mutants),
 `mutation_incomplete` (mutants not tested, with `--strict` or in `check mutation`), `search_incomplete`
@@ -589,6 +592,27 @@ A bug's report says what failed. `snappea-compat` prints upstream's text instead
   ```
 
 The JSON result has the same text in each failed test case's `bug.report`.
+
+After a liveness bug or a deadlock, `snappea check` and `snappea replay` also list the
+events the failing spec saw since it was last in a cold state, in order, then the last
+event any machine took and how the run ended. For a deadlock, the spec is the first hot
+one. Repeats in a row collapse to one line with a count. The first line is kept and the
+latest ones are shown, so a finite retry budget running out appears in order. The list
+gives the order of events, not a cause:
+
+```
+Answered detected liveness bug in hot state 'Waiting' at the end of program execution.
+Events spec Answered saw since it was last in a cold state (event order only, not a cause):
+  Client(1): eReq with payload (1) in 'Idle'
+  -> hot state 'Waiting'
+  Client(1): eReq with payload (2) in 'Waiting'
+  Client(1): eReq with payload (3) in 'Waiting'
+  last event any machine took: Server(2) took eReq with payload (3) in 'S'
+  then no machine had work left; Answered is still in 'Waiting'
+```
+
+The JSON has the same lines in `bug.event_order` (and in each `more_bugs` entry, and in
+`snappea replay --json`). The full log stays in `bug.txt` and `snappea replay -v`.
 
 ### Several failures in one test case
 
@@ -936,6 +960,27 @@ because no test case reached the failing schedule within its schedules;
 schedules, so no test case can detect it as written. Some mutants cannot be detected by
 any test: `x < n` and `x <= n` behave the same if `x` never equals `n`.
 
+Undetected mutants that stop the same behavior are listed together. A behavior is a
+machine entering a state or handling an event in a state. After the search,
+`snappea check` runs each failing survivor briefly with coverage on, next to the
+unchanged model on the same seeds. When several survivors never do something that the
+unchanged model always does, they form a group, such as removing a read request,
+dropping the page fetch and emptying the reply handler, which all stop
+`Reader entered 'Done'`. The group shows under one representative, the member that
+stops the fewest behaviors:
+
+```
+error[undetected-mutant]: tree.p:27: Reader.Reading, on ePage: the test cases still pass with this change: removed the whole body (2 statements)
+  note: 4 more undetected changes stop the same behavior, which the unchanged model's schedules of tcRead show and theirs never do: Reader entered 'Done'
+      tree.p:11  Store.Serving, on eRead: removed `send r, eReadResp, 1;`
+      ...
+  help: one check may cover the group: make a spec or test case require that Reader entered 'Done'
+```
+
+The evidence is sampled schedules, not proof. A survivor that stops nothing, or
+nothing another survivor stops, is listed on its own. Grouping is skipped when the
+time limit was reached, since under-searched mutants are not survivors.
+
 Forcing an `if` into an empty branch and removing that `if` produce the same mutant
 program. Both source changes remain visible. When both request the same search, the
 runner can use the completed turn for either.
@@ -1090,8 +1135,11 @@ detected nor undetected. Mutation testing is skipped when a test case fails: fix
 first. Undetected mutants fail the check (exit 1) unless `--warn mutation` is given;
 untested ones fail only `--deny mutation`, `snappea check mutation` and `--strict`. The JSON result has every undetected mutant under `mutation.undetected`, with
 its `file`, `line`, `context`, `mutation`, `change`, `test_cases`, `schedules`,
-`search_complete`, `changes_a_value`, `unchecked_variable` and, for a coarse mutant, the undetected mutants inside it
-(`undetected_inside`); `undetected_inside_undetected` counts those. `unreached` counts
+`search_complete`, `changes_a_value`, `unchecked_variable`, `group` (an index into
+`survivor_groups`, or null) and, for a coarse mutant, the undetected mutants inside it
+(`undetected_inside`); `undetected_inside_undetected` counts those. `survivor_groups`
+lists each group's `missing` behaviors, `test_cases` and `members` (the representative
+first). `unreached` counts
 the mutants of code no passing test case ran and `unreached_code` lists where they are;
 `complete` is false when a mutant of the code that ran has no verdict.
 

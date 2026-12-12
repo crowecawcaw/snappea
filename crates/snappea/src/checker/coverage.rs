@@ -89,6 +89,9 @@ pub struct CoverageInfo {
     pub links: PairSet,
     /// Monitor states entered, including initial and terminal states.
     pub monitor_states: FxHashSet<StateId>,
+    /// Machine states entered, used only by mutation testing to tell what a change
+    /// stopped from happening; not a feature that guides the search.
+    pub machine_states: FxHashSet<StateId>,
     /// Actual consecutive monitor state entries (not event graph links).
     pub monitor_transitions: FxHashSet<(StateId, StateId)>,
     /// Consecutive state transitions on one machine/monitor instance in one schedule.
@@ -146,6 +149,7 @@ impl CoverageInfo {
             }
         }
         self.queue_policies.extend(std::mem::take(&mut other.queue_policies));
+        self.machine_states.extend(std::mem::take(&mut other.machine_states));
         self.add_features(&other);
     }
 
@@ -229,6 +233,9 @@ impl Coverage {
     }
 
     fn state_enter(&mut self, monitor: bool, instance: usize, state: StateId) {
+        if !monitor {
+            self.info.machine_states.insert(state);
+        }
         let previous = self.run.state_history.insert((monitor, instance), (None, state));
         if let Some((before, last)) = previous {
             self.run.state_history.insert((monitor, instance), (Some(last), state));

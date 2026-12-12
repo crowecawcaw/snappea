@@ -203,6 +203,9 @@ pub struct Report {
     pub unreached: Vec<Mutant>,
     /// `--strict`: every kind of mutant ran, and every undetected one fails the check.
     pub strict: bool,
+    /// Failing undetected mutants that stop the same behavior from happening (see
+    /// [`super::mutation_groups`]).
+    pub groups: Vec<super::mutation_groups::SurvivorGroup>,
 }
 
 /// An undetected mutant: the test cases it ran, its schedules, whether their searches
@@ -394,8 +397,11 @@ impl Report {
         let failing = self.failing();
         let undetected: Vec<_> = self.undetected_indexed().into_iter().filter(|(i, _)| failing.contains(i)).collect();
         if !undetected.is_empty() {
-            let list = &undetected[..undetected.len().min(shown)];
-            for (i, (m, ..)) in list {
+            // a group is listed once, under its representative
+            let grouped: BTreeSet<usize> = self.groups.iter().flat_map(|g| g.members[1..].iter().copied()).collect();
+            let listed: Vec<_> = undetected.iter().filter(|(i, _)| !grouped.contains(i)).collect();
+            let list = &listed[..listed.len().min(shown)];
+            for (i, (m, ..)) in list.iter().copied() {
                 let inside = if self.inside(*i) == 0 { "" } else { " (and more undetected inside it:)" };
                 // one self-contained line per mutant, shaped like a lint error: output is often
                 // filtered to its `error` lines
@@ -413,6 +419,22 @@ impl Report {
                     .filter(|(_, v)| matches!(v, Verdict::Subsumed { by, .. } if by == i))
                 {
                     out.push(format!("      {}  {}", location(c), c.description));
+                }
+                let group = self.groups.iter().find(|g| g.members[0] == *i);
+                if let Some(g) = group {
+                    let n = g.members.len() - 1;
+                    out.push(format!(
+                        "  note: {} more undetected change{} stop{} the same behavior, which the unchanged model's schedules of {} show and theirs never do: {}",
+                        n,
+                        plural(n),
+                        if n == 1 { "s" } else { "" },
+                        g.tests.join(", "),
+                        g.missing.join("; ")
+                    ));
+                    for &c in &g.members[1..] {
+                        let c = &self.mutants[c];
+                        out.push(format!("      {}  {}: {}", location(c), c.context, c.description));
+                    }
                 }
                 let why = if let Some(finding) = &m.unread_field {
                     format!("{finding}. If a wrong value would be a bug, make that spec check it against what the spec knows: that a reply carries what its request asked for, or answers a request that is still open. If any value is correct there, suppress `unused-payload-field` at that handler and say why")
@@ -432,8 +454,14 @@ impl Report {
                             .into(),
                     );
                 }
+                if let Some(g) = group {
+                    out.push(format!(
+                        "  help: one check may cover the group: make a spec or test case require that {}",
+                        g.missing[0]
+                    ));
+                }
             }
-            if undetected.len() > list.len() {
+            if listed.len() > list.len() {
                 out.push("  ... and more: fix these first, or see --json for all".into());
             }
             if list.iter().any(|(_, (m, ..))| !m.announces) {
@@ -625,6 +653,7 @@ impl Report {
                 "changes_a_value": !unchanged || m.unchecked.is_some() || m.unobserved_announcement.is_some(),
                 "unchecked_variable": m.unchecked,
                 "unobserved_announcement": m.unobserved_announcement,
+                "group": self.groups.iter().position(|g| g.members.contains(i)),
                 "undetected_inside": self.mutants.iter().zip(&self.verdicts)
                     .filter_map(|(m, v)| match v {
                         Verdict::Subsumed { by, schedules, search_complete, unchanged, .. } if by == i => Some(json!({
@@ -641,6 +670,14 @@ impl Report {
                         _ => None,
                     })
                     .collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+            "survivor_groups": self.groups.iter().map(|g| json!({
+                "missing": g.missing,
+                "test_cases": g.tests,
+                "members": g.members.iter().map(|&i| {
+                    let m = &self.mutants[i];
+                    json!({"file": m.file, "line": m.line, "context": m.context, "mutation": m.change.name(), "change": m.description})
+                }).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
             "likely_equivalent": self.mutants.iter().zip(&self.verdicts).filter_map(|(m, v)| match v {
                 Verdict::LikelyEquivalent { why, tests, schedules, accept, suppression } => Some(json!({
@@ -1022,7 +1059,7 @@ pub fn run(
         json!({"file": m.file, "line": m.line, "mutation": m.change.name(), "change": m.description, "reasons": reasons})
     }).collect();
     let suppression_advisories = super::mutation_suppression::advisories(prog, &mutants, &verdicts);
-    let report = Report {
+    let mut report = Report {
         suppression_advisories,
         suppression_details,
         stale_suppressions,
@@ -1039,7 +1076,22 @@ pub fn run(
         first_pass_seconds,
         unreached,
         strict,
+        groups: Vec::new(),
     };
+    if !time_limit_reached {
+        let failing = report.failing();
+        let candidates: Vec<(usize, &[String])> = failing
+            .iter()
+            .filter_map(|&i| match &report.verdicts[i] {
+                Verdict::Undetected { tests, .. } => Some((i, tests.as_slice())),
+                _ => None,
+            })
+            .collect();
+        let groups =
+            super::mutation_groups::group(&*host, deadline, prog, &report.mutants, &candidates, passed, &test_opts);
+        report.groups = groups;
+        report.seconds = host.now() - start;
+    }
     if let Some(t) = progress.as_mut() {
         let (detected, tested) = (report.detected(), report.tested());
         t.finish(host, |phase| *phase = Phase::Mutation { detected, mutants: tested });
@@ -1716,9 +1768,9 @@ impl Output for Flag<'_> {
 }
 
 /// Engine output that is discarded, cancelled at a deadline.
-struct Deadline<'h> {
-    host: &'h dyn Host,
-    deadline: f64,
+pub(super) struct Deadline<'h> {
+    pub(super) host: &'h dyn Host,
+    pub(super) deadline: f64,
 }
 
 impl Output for Deadline<'_> {
