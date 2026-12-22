@@ -949,7 +949,7 @@ pub(in crate::cli) fn outer_bounds(cfg: &CheckConfig, cases: &[Value], mutation:
         if mutation["time_limit_reached"] == true {
             stopped.push("mutants");
         }
-        if mutation["unchanged_search_cut"].as_array().is_some_and(|a| !a.is_empty()) {
+        if mutation["unchanged_search_cuts"].as_array().is_some_and(|a| a.iter().any(|c| c["timed"] == true)) {
             stopped.push("unchanged_search");
         }
         if mutation["grouping_cut"] == true {

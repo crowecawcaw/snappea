@@ -220,8 +220,15 @@ fn a_mutation_time_limit_reached_before_the_schedule_count_fails_the_check() {
     let result = json(&h);
     let mutation = &result["mutation"];
     assert_eq!(mutation["outer_bound_reached"], true, "{mutation}");
-    // the searches that set how a mutant's turns run were cut too
-    assert_eq!(mutation["unchanged_search_cut"], serde_json::json!(["tcThree", "tcAgain"]), "{mutation}");
+    // the searches that set how a mutant's turns run were cut too, by the whole time limit:
+    // tcThree's exact search used up what was left, so tcAgain's first search was cut
+    assert_eq!(cut_searches(mutation), [("tcThree", "exact", "time_limit"), ("tcAgain", "first", "time_limit")]);
+    let cuts = mutation["unchanged_search_cuts"].as_array().unwrap();
+    assert_eq!(cuts[0]["schedule_budget"], 1000, "{mutation}");
+    for cut in cuts {
+        assert!(cut["schedules"].as_u64().unwrap() < cut["schedule_budget"].as_u64().unwrap(), "{cut}");
+    }
+    assert!(cuts[0]["schedules"].as_u64().unwrap() > 0, "{mutation}");
     let bounds = result["summary"]["outer_bounds"].as_array().unwrap();
     assert_eq!(bounds.last().unwrap()["limit"], "--mutation-timeout", "{}", result["summary"]);
     assert_eq!(snappea(&mut h, &args), 1);
@@ -242,13 +249,96 @@ fn without_a_schedule_count_the_unchanged_search_cut_is_reported_but_not_a_failu
     let result = json(&h);
     let mutation = &result["mutation"];
     // a twentieth of the time limit: time for the searches in turns, not for the longer one
-    assert_eq!(mutation["unchanged_search_cut"], serde_json::json!(["tcThree", "tcAgain"]), "{mutation}");
+    assert_eq!(cut_searches(mutation), [("tcThree", "exact", "time_share"), ("tcAgain", "exact", "time_share")]);
     assert_eq!(mutation["fixed_schedules"], false, "{mutation}");
     assert_eq!(mutation["outer_bound_reached"], false, "{mutation}");
     assert!(result["summary"].get("outer_bound_reached").is_none(), "{}", result["summary"]);
     // the text of a run without --schedules is as before
     snappea(&mut h, &args[..args.len() - 1]);
     assert!(!h.stdout.contains("searches of the unchanged model"), "{}", h.stdout);
+}
+
+#[test]
+fn an_exact_search_with_the_time_for_it_stops_only_at_its_schedule_budget() {
+    let mut h = host(COUNTER);
+    h.clock = millis!();
+    for args in [
+        &["check", "mutation", "counter.p", "--seed", "1", "--schedules", "100", "--mutation-timeout", "10m"][..],
+        &["check", "mutation", "counter.p", "--seed", "1", "--timeout", "2s", "--mutation-timeout", "10m"][..],
+    ] {
+        snappea(&mut h, &[args, &["--json"]].concat());
+        let mutation = &json(&h)["mutation"];
+        // the search does not complete in 1,000 schedules, on any host
+        assert_eq!(
+            cut_searches(mutation),
+            [("tcThree", "exact", "schedule_budget"), ("tcAgain", "exact", "schedule_budget")],
+            "{args:?}"
+        );
+        for cut in mutation["unchanged_search_cuts"].as_array().unwrap() {
+            assert_eq!(cut["schedules"], cut["schedule_budget"], "{cut}");
+            assert_eq!(cut["schedule_budget"], 1000, "{cut}");
+            assert_eq!(cut["timed"], false, "{cut}");
+        }
+        assert_eq!(mutation["outer_bound_reached"], false, "{mutation}");
+    }
+}
+
+/// One client adds once: the search completes in a turn.
+const ONCE: &str = "event eAdd: int;
+
+machine Counter {
+  start state S {
+    on eAdd do (n: int) {
+      announce eAdd, n;
+    }
+  }
+}
+
+spec Bounded observes eAdd {
+  start state S {
+    on eAdd do (n: int) {
+      assert n >= 0, \"negative\";
+    }
+  }
+}
+
+machine Main {
+  start state S {
+    entry {
+      var c: Counter;
+      c = new Counter();
+      send c, eAdd, choose(3);
+    }
+  }
+}
+
+test tcOnce [main=Main]: assert Bounded in { Main, Counter };
+";
+
+#[test]
+fn a_search_that_completes_in_a_turn_is_not_cut() {
+    let mut h = host(ONCE);
+    h.clock = millis!();
+    snappea(&mut h, &["check", "mutation", "counter.p", "--seed", "1", "--schedules", "100", "--json"]);
+    let mutation = &json(&h)["mutation"];
+    // mutants ran on tcOnce, so its unchanged model was searched
+    assert!(mutation["mutants"].as_u64().unwrap() > 0, "{mutation}");
+    assert_eq!((&mutation["not_tested"], &mutation["unreached"]), (&0.into(), &0.into()), "{mutation}");
+    assert_eq!(mutation["unchanged_search_cuts"], serde_json::json!([]), "{mutation}");
+    assert_eq!(mutation["outer_bound_reached"], false, "{mutation}");
+}
+
+/// `(test_case, search, reason)` of each of `mutation`'s cut searches of the unchanged model.
+fn cut_searches(mutation: &Value) -> Vec<(&str, &str, &str)> {
+    fn text(v: &Value) -> &str {
+        v.as_str().unwrap_or_else(|| panic!("not a string: {v}"))
+    }
+    mutation["unchanged_search_cuts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{mutation}"))
+        .iter()
+        .map(|c| (text(&c["test_case"]), text(&c["search"]), text(&c["reason"])))
+        .collect()
 }
 
 #[test]

@@ -41,7 +41,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::checker::code_coverage::Hits;
-use crate::checker::engine::{Checker, CheckerOptions, Output};
+use crate::checker::engine::{CheckResult, Checker, CheckerOptions, Output};
 use crate::checker::mutation::{self, Mutant};
 use crate::checker::mutation_screen::MutationScreen;
 use crate::checker::strategy::StrategyKind;
@@ -194,10 +194,10 @@ pub struct Report {
     /// A schedule count was given: each mutant's budget, with the time limit only an outer
     /// bound (see [`Report::outer_bound_reached`]).
     pub fixed_budget: bool,
-    /// The test cases whose unchanged search, which decides whether a mutant's turns there
-    /// run to completion (see [`EXACT`]), a time limit stopped: a twentieth of the time
-    /// limit without a schedule count, the time limit with one.
-    pub unchanged_search_cut: Vec<String>,
+    /// The searches of the unchanged model, which set how a mutant's turns run on a test
+    /// case (see [`EXACT`]), that stopped before they completed, with why and how far they
+    /// got.
+    pub unchanged_search_cuts: Vec<SearchCut>,
     /// The time limit stopped the grouping of the undetected mutants (see [`Report::groups`]).
     pub grouping_cut: bool,
     /// Undetected mutants got up to [`SCHEDULES`] on each test case (`check mutation`), not
@@ -216,6 +216,97 @@ pub struct Report {
     /// Failing undetected mutants that stop the same behavior from happening (see
     /// [`super::mutation_groups`]).
     pub groups: Vec<super::mutation_groups::SurvivorGroup>,
+}
+
+/// A search of the unchanged model on one test case, before the mutants run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnchangedSearch {
+    /// [`TURN`] schedules: the bound-hit rate and the step bounds for the mutants.
+    First,
+    /// [`TURN`] schedules with the learned step bounds: whether the unchanged model still
+    /// passes with them, and whether its search completes in a turn.
+    Capped,
+    /// [`EXACT`] schedules, when a turn did not complete the search: whether a mutant's
+    /// search there runs to completion.
+    Exact,
+}
+
+impl UnchangedSearch {
+    pub fn name(self) -> &'static str {
+        match self {
+            UnchangedSearch::First => "first",
+            UnchangedSearch::Capped => "capped",
+            UnchangedSearch::Exact => "exact",
+        }
+    }
+}
+
+/// Why a search of the unchanged model stopped before it completed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CutReason {
+    /// The mutation time limit.
+    TimeLimit,
+    /// The exact search's share of the mutation time limit: a twentieth, without a schedule
+    /// count.
+    TimeShare,
+    /// [`EXACT`] schedules ran and the search was still incomplete. The same on every host:
+    /// mutants on that test case run in turns.
+    ScheduleBudget,
+    /// The search found a bug with the step bounds learned from the first search, so they
+    /// are not used. The same on every host.
+    Bug,
+}
+
+impl CutReason {
+    pub fn name(self) -> &'static str {
+        match self {
+            CutReason::TimeLimit => "time_limit",
+            CutReason::TimeShare => "time_share",
+            CutReason::ScheduleBudget => "schedule_budget",
+            CutReason::Bug => "bug",
+        }
+    }
+
+    /// A time limit stopped the search, so how far it got depends on the host.
+    pub fn timed(self) -> bool {
+        matches!(self, CutReason::TimeLimit | CutReason::TimeShare)
+    }
+}
+
+/// A search of the unchanged model that stopped before it completed (see
+/// [`Report::unchanged_search_cuts`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchCut {
+    pub test_case: String,
+    pub search: UnchangedSearch,
+    pub reason: CutReason,
+    /// Schedules the search ran; on a time cut, the last may have been cut short.
+    pub schedules: usize,
+    /// Schedules it could run.
+    pub schedule_budget: usize,
+}
+
+impl SearchCut {
+    fn new(test_case: &str, search: UnchangedSearch, reason: CutReason, r: &CheckResult, budget: usize) -> Self {
+        SearchCut {
+            test_case: test_case.to_owned(),
+            search,
+            reason,
+            schedules: r.report.explored_fair_schedules + r.report.explored_unfair_schedules,
+            schedule_budget: budget,
+        }
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "test_case": self.test_case,
+            "search": self.search.name(),
+            "reason": self.reason.name(),
+            "timed": self.reason.timed(),
+            "schedules": self.schedules,
+            "schedule_budget": self.schedule_budget,
+        })
+    }
 }
 
 /// An undetected mutant: the test cases it ran, its schedules, whether their searches
@@ -291,7 +382,18 @@ impl Report {
     /// With a schedule count: whether the time limit stopped a part of mutation testing
     /// before the count did, so that its results depend on how fast the host is.
     pub fn outer_bound_reached(&self) -> bool {
-        self.fixed_budget && (self.time_limit_reached || self.grouping_cut || !self.unchanged_search_cut.is_empty())
+        self.fixed_budget && (self.time_limit_reached || self.grouping_cut || !self.timed_cuts().is_empty())
+    }
+
+    /// The test cases whose unchanged search a time limit stopped.
+    pub fn timed_cuts(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = Vec::new();
+        for c in self.unchanged_search_cuts.iter().filter(|c| c.reason.timed()) {
+            if !names.contains(&c.test_case.as_str()) {
+                names.push(&c.test_case);
+            }
+        }
+        names
     }
 
     fn deeper_search_may_detect(&self) -> bool {
@@ -602,11 +704,12 @@ impl Report {
                 ));
             }
         }
-        // without a schedule count, JSON lists the cut searches (`unchanged_search_cut`)
-        if self.fixed_budget && !self.unchanged_search_cut.is_empty() {
+        // without a schedule count, JSON lists the cut searches (`unchanged_search_cuts`)
+        let timed = self.timed_cuts();
+        if self.fixed_budget && !timed.is_empty() {
             out.push(format!(
                 "note: the time limit stopped the searches of the unchanged model on {}, which set how mutants there run. Raise --mutation-timeout.",
-                self.unchanged_search_cut.join(", ")
+                timed.join(", ")
             ));
         }
         if self.grouping_cut && self.fixed_budget {
@@ -775,7 +878,7 @@ impl Report {
             "schedules_per_mutant": self.budget,
             "fixed_schedules": self.fixed_budget,
             "outer_bound_reached": self.outer_bound_reached(),
-            "unchanged_search_cut": self.unchanged_search_cut,
+            "unchanged_search_cuts": self.unchanged_search_cuts.iter().map(SearchCut::json).collect::<Vec<_>>(),
             "grouping_cut": self.grouping_cut,
             "deeper_search_may_detect": self.deeper_search_may_detect(),
             "reused_turns": self.reused_turns,
@@ -937,7 +1040,7 @@ pub fn run(
     let mut test_opts = vec![opts.clone(); passed.len()];
     // schedules of each test case's complete search without a change, if it completed
     let mut size: Vec<Option<usize>> = vec![None; passed.len()];
-    let mut unchanged_search_cut = Vec::new();
+    let mut unchanged_search_cuts = Vec::new();
     for t in 0..passed.len() {
         if states.iter().any(|s| !s.suppressed && s.equivalent.is_none() && s.covering.contains(&t)) {
             let mut out = Watch::new(Box::new(Deadline { host: &*host, deadline }), 1.0);
@@ -945,7 +1048,9 @@ pub fn run(
             if res.cancelled || out.schedules == 0 {
                 // a runaway's stop is no cut; the time limit's is
                 if res.cancelled && !out.runaway {
-                    unchanged_search_cut.push(passed[t].0.name.clone());
+                    let cut =
+                        SearchCut::new(&passed[t].0.name, UnchangedSearch::First, CutReason::TimeLimit, &res, TURN);
+                    unchanged_search_cuts.push(cut);
                 }
                 continue;
             }
@@ -976,9 +1081,14 @@ pub fn run(
             };
             let Ok(r) = base.check_mutation(&passed[t].0, &capped, &mut out) else { continue };
             if r.cancelled || r.report.num_bugs > 0 {
-                if r.cancelled {
-                    unchanged_search_cut.push(passed[t].0.name.clone());
-                }
+                let reason = if r.cancelled { CutReason::TimeLimit } else { CutReason::Bug };
+                unchanged_search_cuts.push(SearchCut::new(
+                    &passed[t].0.name,
+                    UnchangedSearch::Capped,
+                    reason,
+                    &r,
+                    TURN,
+                ));
                 continue;
             }
             size[t] = complete(&r);
@@ -990,13 +1100,27 @@ pub fn run(
                     (None, Some(limit)) => deadline.min(host.now() + limit / 20.0),
                     _ => deadline,
                 };
+                let timed = if cap < deadline { CutReason::TimeShare } else { CutReason::TimeLimit };
                 let mut out = Deadline { host: &*host, deadline: cap };
                 let exact = CheckerOptions { iterations: EXACT, ..test_opts[t].clone() };
                 if let Ok(r) = base.check_mutation(&passed[t].0, &exact, &mut out) {
-                    if r.cancelled {
-                        unchanged_search_cut.push(passed[t].0.name.clone());
-                    }
                     size[t] = complete(&r);
+                    let reason = if r.cancelled {
+                        Some(timed)
+                    } else if r.report.num_bugs > 0 {
+                        Some(CutReason::Bug)
+                    } else {
+                        size[t].is_none().then_some(CutReason::ScheduleBudget)
+                    };
+                    if let Some(reason) = reason {
+                        unchanged_search_cuts.push(SearchCut::new(
+                            &passed[t].0.name,
+                            UnchangedSearch::Exact,
+                            reason,
+                            &r,
+                            EXACT,
+                        ));
+                    }
                 }
             }
         }
@@ -1124,7 +1248,7 @@ pub fn run(
         time_limit_reached,
         budget: standard,
         fixed_budget: fixed.is_some(),
-        unchanged_search_cut,
+        unchanged_search_cuts,
         grouping_cut: false,
         deepened: deepen,
         reused_turns: hits.load(Ordering::Relaxed),

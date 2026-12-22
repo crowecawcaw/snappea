@@ -1170,8 +1170,16 @@ the first turns, the budget is still the one the run would have used (JSON
 `schedules_per_mutant`). Before the mutants, mutation testing searches each test case
 without a change for up to 1,000 schedules, within a twentieth of the time limit: a
 test case whose search completes there gets each mutant's search to completion too. A
-search a time limit stopped is listed in `mutation.unchanged_search_cut`; give it more
-time for verdicts that do not depend on the host, or use `--schedules` (see
+search of the unchanged model that stopped before it completed is listed in
+`mutation.unchanged_search_cuts`, each with its `test_case`, `search` (`first` and
+`capped`: the 100-schedule searches, which a turn that ends incomplete does not cut;
+`exact`: the 1,000-schedule one), `reason` (`time_limit`: the time limit; `time_share`:
+the twentieth of it, for `exact` only; `schedule_budget`: the 1,000 schedules ran;
+`bug`: a bug with the step bounds mutation testing learned, which it then does not use),
+`timed` (a time limit stopped it, so the result depends on the host), `schedules` (how
+many ran; on a time cut the last may be partial) and `schedule_budget`. Give a search a
+time limit stopped more time for verdicts that do not depend on the host, or use
+`--schedules` (see
 [Same result on every host](#same-result-on-every-host)), with which that search gets
 the whole time limit, and a cut there is an outer bound reached. In `snappea check`, code no passing test case ran is a coverage
 gap, so its mutants are listed but change nothing. A mutant the checker cannot run
