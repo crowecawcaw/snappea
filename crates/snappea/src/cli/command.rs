@@ -38,8 +38,8 @@ macro_rules! exit_status {
     () => {
         "\
 Exit status: 0 nothing failed; 1 a bug, a required coverage gap, an undetected
-mutant or, with --strict or --deny mutation, an untested one; 2 an error, or
-blocking lint findings with no bug.
+mutant, with --strict or --deny mutation an untested one, or with --schedules an
+outer bound reached; 2 an error, or blocking lint findings with no bug.
 "
     };
 }
@@ -107,12 +107,22 @@ Examples:
   snappea check 'tcRetry*' --timeout 1m   # more search time on a few
   snappea check --warn lint           # explore with lint findings as warnings
   snappea check --strict              # also fail on low-priority mutants and lints
+  snappea check --seed 1 --schedules 2000 --timeout 10m   # same result on every host
 
 Exploration:
       --timeout <DURATION>  Time limit per test case (accepts 90s, 5m, 1h). Without it,
                             the test cases share 10s, and each stops early once its
                             coverage stops growing. Set it before trusting a pass
-                            on a large model.
+                            on a large model. A time limit makes the result depend
+                            on how fast the host is; --schedules does not.
+      --schedules <N>       Schedules per test case, and per mutant on each test
+                            case that runs its code, instead of a time budget. With
+                            --seed the result is the same on every host and at any
+                            -j: each test case runs on one worker, and -j checks
+                            test cases side by side. --timeout and
+                            --mutation-timeout are then only outer bounds (none
+                            without them); reaching one fails the check (JSON:
+                            summary.outer_bound_reached). Use it for CI gates.
   -j, --workers <N>         Worker limit (default: one per CPU core). Lower it on
                             shared machines.
       --seed <N>            Seed for reproducible choices. Not needed to reproduce
@@ -241,6 +251,9 @@ Options:
                             Time limit for mutation testing (default: 5m)
       --timeout <DURATION>  Time limit per test case for the first run (default: the
                             test cases share 10s)
+      --schedules <N>       Schedules per test case and per mutant on each test case,
+                            for the same result on every host (with --seed); the time
+                            limits are then only outer bounds, as for `snappea check`
   -j, --workers <N>         Worker limit (default: one per CPU core)
       --seed <N>            Seed for reproducible choices
       --expect-bug-seeds <N,N,...>  Repeat negative controls and compare failure sites
@@ -258,9 +271,9 @@ Options:
 mutants; `allow mutation-nested[:<kind>]` before a handler, function or machine accepts
 the mutants inside it. See docs/checking-models.md.
 Exit status: 0 every mutant detected; 1 a mutant undetected, a mutant not tested (the
-time limit stopped it, or no passing test case ran its code) or a test case failed;
-2 error, or blocking lint findings with no failed test case (mutation testing still
-runs then).
+time limit stopped it, or no passing test case ran its code), a test case failed, or
+with --schedules an outer bound reached; 2 error, or blocking lint findings with no
+failed test case (mutation testing still runs then).
 Raise --mutation-timeout when mutants are not tested.
 ";
 
@@ -861,6 +874,32 @@ mod tests {
         let args = parse_args(&["--timeout".into(), "30s".into()], CHECK_OPTS).unwrap();
         check_config(&args, &mut cfg, &mut suite).unwrap();
         assert_eq!((cfg.timeout, suite.budget), (Some(30), None));
+    }
+
+    #[test]
+    fn schedules_replace_the_time_budget() {
+        let (mut cfg, mut suite) = (CheckConfig::snappea(), SuiteConfig::default());
+        let args = parse_args(&["--schedules".into(), "500".into()], CHECK_OPTS).unwrap();
+        check_config(&args, &mut cfg, &mut suite).unwrap();
+        assert_eq!((cfg.iterations, cfg.timeout, suite.budget, suite.side_by_side), (500, None, None, true));
+        assert_eq!(check_cmd::mutation_timeout(&args, MUTATION_TIMEOUT, &cfg), Ok(None));
+        // a time limit given stays, as an outer bound
+        let (mut cfg, mut suite) = (CheckConfig::snappea(), SuiteConfig::default());
+        let args = parse_args(
+            &[
+                "--schedules".into(),
+                "500".into(),
+                "--timeout".into(),
+                "1m".into(),
+                "--mutation-timeout".into(),
+                "5m".into(),
+            ],
+            CHECK_OPTS,
+        )
+        .unwrap();
+        check_config(&args, &mut cfg, &mut suite).unwrap();
+        assert_eq!((cfg.iterations, cfg.timeout, suite.budget), (500, Some(60), None));
+        assert_eq!(check_cmd::mutation_timeout(&args, MUTATION_TIMEOUT, &cfg), Ok(Some(300)));
     }
 
     #[test]

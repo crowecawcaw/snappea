@@ -8,6 +8,7 @@ questions:
   - "Does a failing test case report every spec it violates, or only the first?"
   - "What do the scenario coverage terms mean, and when does a scenario fail a check?"
   - "What happens when a check nears its memory limit?"
+  - "How do I get the same result on every host, e.g. for a CI gate?"
 ---
 
 # Checking P models
@@ -210,6 +211,44 @@ it before trusting a pass on a large model. A test case whose exhaustive search 
 still running never stops early for coverage: finishing the search proves more than
 sampling finds.
 
+### Same result on every host
+
+A time budget makes the result depend on the host. `--timeout`, the shared 10
+seconds, the early stop once coverage stops growing, the search for further failures
+(as long as the first bug took) and `--mutation-timeout` all measure time, so a slower
+or busier machine explores fewer schedules: a verdict, a coverage gap or a mutant's
+verdict can differ between a laptop and a CI runner, or between two runs on one runner.
+The worker count matters too: worker `w` of a test case explores with seed
+`seed + 673 * w`, so `-j 4` and `-j 8` explore different schedules.
+
+`--schedules N` gives each test case a fixed number of schedules instead:
+
+```sh
+snappea check --seed 1 --schedules 2000 --timeout 10m --mutation-timeout 30m
+```
+
+With a fixed `--seed`, the result is then the same on every host and at any `-j`:
+
+- Each test case explores up to N schedules on one worker. `-j` sets how many test
+  cases are checked side by side, which changes only how long the check takes.
+- No test case stops early for coverage, and the search for further failures
+  (`--max-bugs`) ends with the count, not after a time.
+- In mutation testing, each mutant gets up to N schedules on each test case that runs
+  its code, instead of a budget learned from the other mutants. A mutant whose search
+  completes, or that a test case detects, stops sooner.
+- `--timeout` (per test case) and `--mutation-timeout` are only outer bounds, and
+  there are none without them. Reaching one fails the check (exit 1): the result is
+  then the host-dependent one the count was meant to avoid. JSON has
+  `summary.outer_bound_reached` and `summary.outer_bounds`, which name each test case
+  (`"limit": "--timeout"` or `"memory"`) or mutation testing
+  (`"limit": "--mutation-timeout"`) that a limit stopped, and the text summary says
+  `Outer bound reached`. Raise the limit, or lower N.
+
+Without `--seed`, each run draws a new seed, so runs differ as they do without
+`--schedules`. Pick N from a timed run: `-v` and JSON give each test case's
+`schedules`. A test case whose search completes in fewer schedules is proved and stops
+there, as without `--schedules`.
+
 Each passing test case's line gives a verdict (`verdict` in JSON):
 
 | Text | JSON | Meaning | What to do |
@@ -279,8 +318,8 @@ these statistics does not change state hashing, scheduling choices, or search li
 ### What fails a check
 
 Exit status: 0 nothing failed; 1 a bug, a required coverage gap, an undetected
-mutant or, with --strict or --deny mutation, an untested one; 2 an error, or
-blocking lint findings with no bug.
+mutant, with --strict or --deny mutation an untested one, or with --schedules an
+outer bound reached; 2 an error, or blocking lint findings with no bug.
 
 Besides bugs, `snappea check` reports three kinds of findings. Each one either fails
 the check or is reported as a warning:
@@ -1128,7 +1167,21 @@ incomplete, has no verdict: it is listed under `Not fully tested` with its sched
 (`(only 10 schedules)`) and in JSON under `mutation.under_searched`, not as undetected.
 The fix is a higher `--mutation-timeout`, not an assertion. When the time limit stops
 the first turns, the budget is still the one the run would have used (JSON
-`schedules_per_mutant`). In `snappea check`, code no passing test case ran is a coverage
+`schedules_per_mutant`). Before the mutants, mutation testing searches each test case
+without a change for up to 1,000 schedules, within a twentieth of the time limit: a
+test case whose search completes there gets each mutant's search to completion too. A
+search of the unchanged model that stopped before it completed is listed in
+`mutation.unchanged_search_cuts`, each with its `test_case`, `search` (`first` and
+`capped`: the 100-schedule searches, which a turn that ends incomplete does not cut;
+`exact`: the 1,000-schedule one), `reason` (`time_limit`: the time limit; `time_share`:
+the twentieth of it, for `exact` only; `schedule_budget`: the 1,000 schedules ran;
+`bug`: a bug with the step bounds mutation testing learned, which it then does not use),
+`timed` (a time limit stopped it, so the result depends on the host), `schedules` (how
+many ran; on a time cut the last may be partial) and `schedule_budget`. Give a search a
+time limit stopped more time for verdicts that do not depend on the host, or use
+`--schedules` (see
+[Same result on every host](#same-result-on-every-host)), with which that search gets
+the whole time limit, and a cut there is an outer bound reached. In `snappea check`, code no passing test case ran is a coverage
 gap, so its mutants are listed but change nothing. A mutant the checker cannot run
 (a snappea bug) is listed with its error under `mutation.failed_to_run`; it is neither
 detected nor undetected. Mutation testing is skipped when a test case fails: fix the bug

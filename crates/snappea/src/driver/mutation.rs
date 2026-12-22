@@ -41,7 +41,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::checker::code_coverage::Hits;
-use crate::checker::engine::{Checker, CheckerOptions, Output};
+use crate::checker::engine::{CheckResult, Checker, CheckerOptions, Output};
 use crate::checker::mutation::{self, Mutant};
 use crate::checker::mutation_screen::MutationScreen;
 use crate::checker::strategy::StrategyKind;
@@ -188,8 +188,18 @@ pub struct Report {
     pub suppression_advisories: Vec<Value>,
     pub seconds: f64,
     pub time_limit_reached: bool,
-    /// Schedules each undetected mutant could get on each test case (see [`budget`]).
+    /// Schedules each undetected mutant could get on each test case: the schedule count
+    /// ([`CheckConfig::iterations`]) when one was given, else learned (see [`budget`]).
     pub budget: usize,
+    /// A schedule count was given: each mutant's budget, with the time limit only an outer
+    /// bound (see [`Report::outer_bound_reached`]).
+    pub fixed_budget: bool,
+    /// The searches of the unchanged model, which set how a mutant's turns run on a test
+    /// case (see [`EXACT`]), that stopped before they completed, with why and how far they
+    /// got.
+    pub unchanged_search_cuts: Vec<SearchCut>,
+    /// The time limit stopped the grouping of the undetected mutants (see [`Report::groups`]).
+    pub grouping_cut: bool,
     /// Undetected mutants got up to [`SCHEDULES`] on each test case (`check mutation`), not
     /// only the learned budget.
     pub deepened: bool,
@@ -206,6 +216,97 @@ pub struct Report {
     /// Failing undetected mutants that stop the same behavior from happening (see
     /// [`super::mutation_groups`]).
     pub groups: Vec<super::mutation_groups::SurvivorGroup>,
+}
+
+/// A search of the unchanged model on one test case, before the mutants run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnchangedSearch {
+    /// [`TURN`] schedules: the bound-hit rate and the step bounds for the mutants.
+    First,
+    /// [`TURN`] schedules with the learned step bounds: whether the unchanged model still
+    /// passes with them, and whether its search completes in a turn.
+    Capped,
+    /// [`EXACT`] schedules, when a turn did not complete the search: whether a mutant's
+    /// search there runs to completion.
+    Exact,
+}
+
+impl UnchangedSearch {
+    pub fn name(self) -> &'static str {
+        match self {
+            UnchangedSearch::First => "first",
+            UnchangedSearch::Capped => "capped",
+            UnchangedSearch::Exact => "exact",
+        }
+    }
+}
+
+/// Why a search of the unchanged model stopped before it completed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CutReason {
+    /// The mutation time limit.
+    TimeLimit,
+    /// The exact search's share of the mutation time limit: a twentieth, without a schedule
+    /// count.
+    TimeShare,
+    /// [`EXACT`] schedules ran and the search was still incomplete. The same on every host:
+    /// mutants on that test case run in turns.
+    ScheduleBudget,
+    /// The search found a bug with the step bounds learned from the first search, so they
+    /// are not used. The same on every host.
+    Bug,
+}
+
+impl CutReason {
+    pub fn name(self) -> &'static str {
+        match self {
+            CutReason::TimeLimit => "time_limit",
+            CutReason::TimeShare => "time_share",
+            CutReason::ScheduleBudget => "schedule_budget",
+            CutReason::Bug => "bug",
+        }
+    }
+
+    /// A time limit stopped the search, so how far it got depends on the host.
+    pub fn timed(self) -> bool {
+        matches!(self, CutReason::TimeLimit | CutReason::TimeShare)
+    }
+}
+
+/// A search of the unchanged model that stopped before it completed (see
+/// [`Report::unchanged_search_cuts`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchCut {
+    pub test_case: String,
+    pub search: UnchangedSearch,
+    pub reason: CutReason,
+    /// Schedules the search ran; on a time cut, the last may have been cut short.
+    pub schedules: usize,
+    /// Schedules it could run.
+    pub schedule_budget: usize,
+}
+
+impl SearchCut {
+    fn new(test_case: &str, search: UnchangedSearch, reason: CutReason, r: &CheckResult, budget: usize) -> Self {
+        SearchCut {
+            test_case: test_case.to_owned(),
+            search,
+            reason,
+            schedules: r.report.explored_fair_schedules + r.report.explored_unfair_schedules,
+            schedule_budget: budget,
+        }
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "test_case": self.test_case,
+            "search": self.search.name(),
+            "reason": self.reason.name(),
+            "timed": self.reason.timed(),
+            "schedules": self.schedules,
+            "schedule_budget": self.schedule_budget,
+        })
+    }
 }
 
 /// An undetected mutant: the test cases it ran, its schedules, whether their searches
@@ -278,6 +379,23 @@ impl Report {
 
     /// Every undetected mutant ran, changed a value, and had an incomplete search, so a
     /// deeper search than the quick check's may still detect it (see [`Report::deepened`]).
+    /// With a schedule count: whether the time limit stopped a part of mutation testing
+    /// before the count did, so that its results depend on how fast the host is.
+    pub fn outer_bound_reached(&self) -> bool {
+        self.fixed_budget && (self.time_limit_reached || self.grouping_cut || !self.timed_cuts().is_empty())
+    }
+
+    /// The test cases whose unchanged search a time limit stopped.
+    pub fn timed_cuts(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = Vec::new();
+        for c in self.unchanged_search_cuts.iter().filter(|c| c.reason.timed()) {
+            if !names.contains(&c.test_case.as_str()) {
+                names.push(&c.test_case);
+            }
+        }
+        names
+    }
+
     fn deeper_search_may_detect(&self) -> bool {
         let mut any = false;
         let all = self.mutants.iter().zip(&self.verdicts).all(|(m, v)| match v {
@@ -586,6 +704,19 @@ impl Report {
                 ));
             }
         }
+        // without a schedule count, JSON lists the cut searches (`unchanged_search_cuts`)
+        let timed = self.timed_cuts();
+        if self.fixed_budget && !timed.is_empty() {
+            out.push(format!(
+                "note: the time limit stopped the searches of the unchanged model on {}, which set how mutants there run. Raise --mutation-timeout.",
+                timed.join(", ")
+            ));
+        }
+        if self.grouping_cut && self.fixed_budget {
+            out.push(
+                "note: the time limit stopped the grouping of undetected mutants by the behavior they stop.".into(),
+            );
+        }
         out
     }
 
@@ -745,6 +876,10 @@ impl Report {
             "complete": !self.incomplete(),
             "time_limit_reached": self.time_limit_reached,
             "schedules_per_mutant": self.budget,
+            "fixed_schedules": self.fixed_budget,
+            "outer_bound_reached": self.outer_bound_reached(),
+            "unchanged_search_cuts": self.unchanged_search_cuts.iter().map(SearchCut::json).collect::<Vec<_>>(),
+            "grouping_cut": self.grouping_cut,
             "deeper_search_may_detect": self.deeper_search_may_detect(),
             "reused_turns": self.reused_turns,
             "first_pass_seconds": (self.first_pass_seconds * 1000.0).round() / 1000.0,
@@ -756,7 +891,9 @@ impl Report {
 }
 
 /// Runs the passing test cases `passed` (each with the code it ran) against the mutants
-/// of the code they ran, for at most `time_limit` seconds. `suppressed` lists the code
+/// of the code they ran, for at most `time_limit` seconds (`None`: no limit). With a
+/// schedule count ([`CheckConfig::iterations`]) each mutant gets that many schedules on
+/// each test case, and the time limit is only an outer bound. `suppressed` lists the code
 /// suppression comments exclude, with the ID each allows (see
 /// [`snappea_lint::Linter::mutation_suppressions`]); `coverage_allowed`, the code `allow coverage`
 /// comments say need not run, whose mutants are not reported as unreached. With `deepen`, once every mutant had its
@@ -772,12 +909,13 @@ pub fn run(
     coverage_allowed: &[(crate::syntax::Span, String)],
     drivers: &[bool],
     unread: &[mutation::UnreadField],
-    time_limit: f64,
+    time_limit: Option<f64>,
     deepen: bool,
     strict: bool,
 ) -> Report {
     let start = host.now();
-    let deadline = start + time_limit;
+    let deadline = start + time_limit.unwrap_or(f64::INFINITY);
+    let fixed = (cfg.iterations > 0).then_some(cfg.iterations);
     let tests: Vec<TestCase> = passed.iter().map(|(tc, _)| tc.clone()).collect();
     let base = Checker::with_code_coverage(prog);
     let funs = mutation::mutable_funs(prog, &tests, drivers);
@@ -902,11 +1040,18 @@ pub fn run(
     let mut test_opts = vec![opts.clone(); passed.len()];
     // schedules of each test case's complete search without a change, if it completed
     let mut size: Vec<Option<usize>> = vec![None; passed.len()];
+    let mut unchanged_search_cuts = Vec::new();
     for t in 0..passed.len() {
         if states.iter().any(|s| !s.suppressed && s.equivalent.is_none() && s.covering.contains(&t)) {
             let mut out = Watch::new(Box::new(Deadline { host: &*host, deadline }), 1.0);
             let Ok(res) = base.check_mutation(&passed[t].0, &opts, &mut out) else { continue };
             if res.cancelled || out.schedules == 0 {
+                // a runaway's stop is no cut; the time limit's is
+                if res.cancelled && !out.runaway {
+                    let cut =
+                        SearchCut::new(&passed[t].0.name, UnchangedSearch::First, CutReason::TimeLimit, &res, TURN);
+                    unchanged_search_cuts.push(cut);
+                }
                 continue;
             }
             baseline[t] = out.hits as f64 / out.schedules as f64;
@@ -936,15 +1081,47 @@ pub fn run(
             };
             let Ok(r) = base.check_mutation(&passed[t].0, &capped, &mut out) else { continue };
             if r.cancelled || r.report.num_bugs > 0 {
+                let reason = if r.cancelled { CutReason::TimeLimit } else { CutReason::Bug };
+                unchanged_search_cuts.push(SearchCut::new(
+                    &passed[t].0.name,
+                    UnchangedSearch::Capped,
+                    reason,
+                    &r,
+                    TURN,
+                ));
                 continue;
             }
             size[t] = complete(&r);
             test_opts[t] = capped;
-            // whether a search longer than a turn completes, in a small share of the time
+            // whether a search longer than a turn completes, in a small share of the time;
+            // with a schedule count, in the time limit, so that it does not depend on the host
             if size[t].is_none() {
-                let mut out = Deadline { host: &*host, deadline: deadline.min(host.now() + time_limit / 20.0) };
+                let cap = match (fixed, time_limit) {
+                    (None, Some(limit)) => deadline.min(host.now() + limit / 20.0),
+                    _ => deadline,
+                };
+                let timed = if cap < deadline { CutReason::TimeShare } else { CutReason::TimeLimit };
+                let mut out = Deadline { host: &*host, deadline: cap };
                 let exact = CheckerOptions { iterations: EXACT, ..test_opts[t].clone() };
-                size[t] = base.check_mutation(&passed[t].0, &exact, &mut out).ok().and_then(|r| complete(&r));
+                if let Ok(r) = base.check_mutation(&passed[t].0, &exact, &mut out) {
+                    size[t] = complete(&r);
+                    let reason = if r.cancelled {
+                        Some(timed)
+                    } else if r.report.num_bugs > 0 {
+                        Some(CutReason::Bug)
+                    } else {
+                        size[t].is_none().then_some(CutReason::ScheduleBudget)
+                    };
+                    if let Some(reason) = reason {
+                        unchanged_search_cuts.push(SearchCut::new(
+                            &passed[t].0.name,
+                            UnchangedSearch::Exact,
+                            reason,
+                            &r,
+                            EXACT,
+                        ));
+                    }
+                }
             }
         }
     }
@@ -957,7 +1134,7 @@ pub fn run(
     let mut time_limit_reached = false;
     let testable = states.iter().filter(|s| !s.suppressed && s.equivalent.is_none()).count();
     let mut progress =
-        cfg.progress.map(|_| Tracker::new(Phase::Mutation { detected: 0, mutants: testable }, start, Some(time_limit)));
+        cfg.progress.map(|_| Tracker::new(Phase::Mutation { detected: 0, mutants: testable }, start, time_limit));
     let mut detected = 0;
     if let Some(t) = progress.as_mut() {
         t.tick(host, |_| {});
@@ -970,6 +1147,7 @@ pub fn run(
     let screen_tests: Vec<_> = size.iter().map(|n| n.is_none_or(|n| n > FIRST_TURN)).collect();
     let mut job = Mutants {
         screen_tests: &screen_tests,
+        fixed,
         screen: !opts.timed && opts.latency.is_none() && matches!(crate::checker::time::declares_time(prog), Ok(false)),
         first_pass_schedules: &first_pass_schedules,
         hits: &hits,
@@ -1013,9 +1191,9 @@ pub fn run(
             }
         }
         if phase == LearnedBudget {
-            standard = learned_budget(&states, &mutants);
+            standard = fixed.unwrap_or_else(|| learned_budget(&states, &mutants));
         }
-        let max_schedules = if phase == Deepen { SCHEDULES } else { standard };
+        let max_schedules = if phase == Deepen { fixed.unwrap_or(SCHEDULES) } else { standard };
         let phase_start = host.now();
         let stopped = match threads {
             Some(threads) if workers > 1 => job.run_threads(
@@ -1038,7 +1216,7 @@ pub fn run(
         if stopped {
             // deepening is optional: the limit matters only to a mutant still short of the budget
             if matches!(phase, Screen | FirstTurns) {
-                standard = learned_budget(&states, &mutants);
+                standard = fixed.unwrap_or_else(|| learned_budget(&states, &mutants));
             }
             time_limit_reached = phase != Deepen || states.iter().any(|s| s.next_turn(standard).is_some());
             break;
@@ -1046,7 +1224,7 @@ pub fn run(
     }
     if standard == 0 {
         // the time limit stopped the first phase: the budget the rest would have had
-        standard = learned_budget(&states, &mutants);
+        standard = fixed.unwrap_or_else(|| learned_budget(&states, &mutants));
     }
     let mut verdicts = verdicts(&states, &parent, passed, standard, time_limit_reached);
     for ((m, v), s) in mutants.iter().zip(&mut verdicts).zip(&states) {
@@ -1069,6 +1247,9 @@ pub fn run(
         seconds: host.now() - start,
         time_limit_reached,
         budget: standard,
+        fixed_budget: fixed.is_some(),
+        unchanged_search_cuts,
+        grouping_cut: false,
         deepened: deepen,
         reused_turns: hits.load(Ordering::Relaxed),
         first_pass_schedules: first_pass_schedules.load(Ordering::Relaxed),
@@ -1089,7 +1270,8 @@ pub fn run(
             .collect();
         let groups =
             super::mutation_groups::group(&*host, deadline, prog, &report.mutants, &candidates, passed, &test_opts);
-        report.groups = groups;
+        report.grouping_cut = groups.is_none();
+        report.groups = groups.unwrap_or_default();
         report.seconds = host.now() - start;
     }
     if let Some(t) = progress.as_mut() {
@@ -1407,6 +1589,8 @@ type SharedTurns<'a> = std::sync::Mutex<BTreeMap<(&'a str, usize, u32, usize, bo
 #[derive(Clone, Copy)]
 struct Mutants<'a> {
     screen_tests: &'a [bool],
+    /// The schedule count each mutant gets on each test case, if one was given.
+    fixed: Option<usize>,
     screen: bool,
     first_pass_schedules: &'a std::sync::atomic::AtomicUsize,
     cache: &'a SharedTurns<'a>,
@@ -1428,7 +1612,15 @@ struct Mutants<'a> {
 impl Mutants<'_> {
     fn next(&self, i: usize, state: &State, budget: usize) -> Option<Turn> {
         if !self.screen {
-            return state.next_turn(budget);
+            // no turn runs past the schedule count: not a first turn, nor one run to completion
+            let turn = state.next_turn(budget)?;
+            return match self.fixed {
+                Some(n) => {
+                    Some(Turn { schedules: turn.schedules.min(n.checked_sub(state.planned[turn.test])?), ..turn })
+                        .filter(|t| t.schedules > 0)
+                }
+                None => Some(turn),
+            };
         }
         if state.detected.is_some()
             || state.suppressed

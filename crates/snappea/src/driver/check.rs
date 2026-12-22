@@ -8,7 +8,7 @@
 //! these steps; `snappea` shows the progress only with `--verbose`.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -156,6 +156,11 @@ pub struct SuiteConfig {
     pub expected_bug_seeds: Vec<u32>,
     /// Report every lint suppression, used or not.
     pub list_suppressions: bool,
+    /// Check each test case with one engine worker, up to [`CheckConfig::workers`] test
+    /// cases at once, so that with a fixed seed and schedule count
+    /// ([`CheckConfig::iterations`]) the results do not depend on the worker count
+    /// (`snappea check --schedules`).
+    pub side_by_side: bool,
 }
 
 impl Default for SuiteConfig {
@@ -165,6 +170,7 @@ impl Default for SuiteConfig {
             budget: Some(SUITE_BUDGET),
             expected_bug_seeds: Vec::new(),
             list_suppressions: false,
+            side_by_side: false,
         }
     }
 }
@@ -689,8 +695,16 @@ struct ConsoleOut<'h> {
     memory_stop: Option<MemoryStop>,
 }
 
-/// Fewest seconds a test case searches for further failures after its first bug.
+/// Fewest seconds a test case searches for further failures after its first bug. With a
+/// schedule count ([`CheckerOptions::iterations`]) the search for them ends with the count
+/// instead, so its results do not depend on how fast the host is.
 pub const MORE_BUGS_MIN_SECONDS: f64 = 1.0;
+
+/// Whether the search for further failures after the first ends by time: when it
+/// collects them ([`CheckerOptions::collects_bugs`]) with no schedule count.
+fn more_bugs_by_time(opts: &CheckerOptions) -> bool {
+    opts.collects_bugs() && opts.iterations == 0
+}
 
 impl ConsoleOut<'_> {
     /// Notes that a bug was found, starting the search for further failures.
@@ -729,9 +743,7 @@ impl Output for ConsoleOut<'_> {
         self.host.out_line(s);
     }
     fn error(&mut self, s: &str) {
-        self.host.write(Stream::Out, "Error: ", Some(Color::Red));
-        self.host.write(Stream::Out, s, Some(Color::Yellow));
-        self.host.write(Stream::Out, "\n", None);
+        engine_error(self.host, s);
     }
     fn schedule_novel(&mut self, schedule: usize) {
         self.last_novel = self.last_novel.max(schedule);
@@ -769,6 +781,18 @@ impl Output for ConsoleOut<'_> {
     }
 }
 
+/// Writes an error the engine reported, as the console shows it.
+fn engine_error(host: &mut dyn Host, s: &str) {
+    host.write(Stream::Out, "Error: ", Some(Color::Red));
+    host.write(Stream::Out, s, Some(Color::Yellow));
+    host.write(Stream::Out, "\n", None);
+}
+
+/// The options the engine runs a test case of `loaded` with: `opts`, naming the project.
+fn run_options(loaded: &Loaded, opts: &CheckerOptions) -> CheckerOptions {
+    CheckerOptions { assembly_name: loaded.sources.project_name.clone(), ..opts.clone() }
+}
+
 /// Runs the engine on `tc` with up to `workers` workers (`None` = one per CPU core).
 #[allow(clippy::too_many_arguments)]
 fn run_engine(
@@ -785,7 +809,7 @@ fn run_engine(
 ) -> Result<(CheckResult, usize, bool, Option<MemoryStop>, usize), Exit> {
     let prog = &loaded.analysis.program;
     let checker = if code_coverage { Checker::with_code_coverage(prog) } else { Checker::new(prog) };
-    let opts = &CheckerOptions { assembly_name: loaded.sources.project_name.clone(), ..opts.clone() };
+    let opts = &run_options(loaded, opts);
     // a host without threads runs one worker
     let threads = host.threads();
     let requested = threads.map_or(1, |t| workers.unwrap_or(t.available));
@@ -802,7 +826,7 @@ fn run_engine(
         };
         Tracker::new(phase, start, deadline.map(|d| d - start))
     });
-    let more_bugs = opts.collects_bugs().then(|| (host.now(), None));
+    let more_bugs = more_bugs_by_time(opts).then(|| (host.now(), None));
     let mut out = ConsoleOut {
         host,
         deadline,
@@ -1015,12 +1039,59 @@ impl CaseOutcome {
 
 /// `TestingProcess.Run` for one test case.
 pub fn testing_process(host: &mut dyn Host, loaded: &Loaded, cfg: &CheckConfig) -> Result<CaseOutcome, Exit> {
+    let start = case_start(host, loaded, cfg)?;
+    let engine_start = host.now();
+    let deadline = match cfg.time_share {
+        Some(share) => Some(engine_start + share),
+        None => cfg.timeout.map(|t| engine_start + f64::from(t)),
+    };
+    let plateau = cfg.time_share.map(|share| Plateau::new(engine_start, share));
+    let (res, workers, plateaued, memory_stop, last_novel) = run_engine(
+        host,
+        loaded,
+        &start.tc,
+        &start.opts,
+        deadline,
+        cfg.workers,
+        cfg.code_coverage,
+        cfg.progress.map(|p| (p, engine_start)),
+        plateau,
+    )?;
+    let elapsed = host.now() - engine_start;
+    finish_case(host, loaded, cfg, start, EngineRun { res, workers, plateaued, memory_stop, last_novel, elapsed })
+}
+
+/// A test case about to be explored: the start of [`testing_process`].
+pub struct CaseStart {
+    process_start: f64,
+    tc: crate::sema::TestCase,
+    opts: CheckerOptions,
+}
+
+/// What the engine found for a test case, and how its search ended.
+struct EngineRun {
+    res: CheckResult,
+    workers: usize,
+    plateaued: bool,
+    memory_stop: Option<MemoryStop>,
+    last_novel: usize,
+    /// Seconds the engine took.
+    elapsed: f64,
+}
+
+/// Draws the seed of the test case `cfg` names and sets its engine options.
+fn case_start(host: &mut dyn Host, loaded: &Loaded, cfg: &CheckConfig) -> Result<CaseStart, Exit> {
     let process_start = host.now();
     let seed = match cfg.seed {
         Some(s) => s, // + 673 * TestingProcessId: see `WorkerPool::worker_options`
         None => host.random_seed(),
     };
     let tc = select_test_case(host, loaded, &cfg.test_case_name)?;
+    Ok(CaseStart { process_start, opts: case_options(loaded, cfg, seed), tc })
+}
+
+/// The engine options of a test case of `loaded` set up by `cfg`, with `seed`.
+fn case_options(loaded: &Loaded, cfg: &CheckConfig, seed: u32) -> CheckerOptions {
     let mut opts = engine_options(cfg, seed);
     opts.branching = cfg.style == Style::Snappea;
     if cfg.style == Style::Snappea {
@@ -1033,26 +1104,23 @@ pub fn testing_process(host: &mut dyn Host, loaded: &Loaded, cfg: &CheckConfig) 
             &loaded.linter,
         ));
     }
-    let engine_start = host.now();
-    let deadline = match cfg.time_share {
-        Some(share) => Some(engine_start + share),
-        None => cfg.timeout.map(|t| engine_start + f64::from(t)),
-    };
-    let plateau = cfg.time_share.map(|share| Plateau::new(engine_start, share));
-    let (res, workers, plateaued, memory_stop, last_novel) = run_engine(
-        host,
-        loaded,
-        &tc,
-        &opts,
-        deadline,
-        cfg.workers,
-        cfg.code_coverage,
-        cfg.progress.map(|p| (p, engine_start)),
-        plateau,
-    )?;
-    let engine_elapsed = host.now() - engine_start;
-    // collecting further failures ends by cancelling the search, which is no time-out
-    let collected = opts.collects_bugs() && res.report.num_bugs > 0;
+    opts
+}
+
+/// Reports what the engine found for a test case and writes its files: the end of
+/// [`testing_process`].
+fn finish_case(
+    host: &mut dyn Host,
+    loaded: &Loaded,
+    cfg: &CheckConfig,
+    start: CaseStart,
+    run: EngineRun,
+) -> Result<CaseOutcome, Exit> {
+    let CaseStart { process_start, tc, opts } = start;
+    let EngineRun { res, workers, plateaued, memory_stop, last_novel, elapsed: engine_elapsed } = run;
+    // collecting further failures for a time ends by cancelling the search, which is no
+    // time-out; with a schedule count only a time or memory limit cancels it
+    let collected = more_bugs_by_time(&opts) && res.report.num_bugs > 0;
     let memory_stop = memory_stop.filter(|_| res.cancelled && !collected);
     let snappea = cfg.style == Style::Snappea;
     match memory_stop {
@@ -1211,6 +1279,192 @@ pub fn testing_process(host: &mut dyn Host, loaded: &Loaded, cfg: &CheckConfig) 
         scenario_coverage: crate::driver::scenario::from_report(&res.report, &cfg.test_case_name),
         driver,
     })
+}
+
+/// A test case [`explore_side_by_side`] explored, for [`finish_explored`] to report.
+pub struct Explored {
+    start: CaseStart,
+    /// The engine's console lines, each with whether it is an error.
+    lines: Vec<(bool, String)>,
+    part: Result<Exploration, String>,
+    last_novel: usize,
+    memory_stop: Option<MemoryStop>,
+    elapsed: f64,
+}
+
+/// A message from a test case explored by [`explore_side_by_side`].
+enum Ahead {
+    Started(usize),
+    Line(usize, bool, String),
+    Done(usize, Box<Result<Exploration, String>>, usize),
+}
+
+/// The output of one test case explored by [`explore_side_by_side`], cancelled by a flag.
+struct AheadOut<'a> {
+    tx: mpsc::Sender<Ahead>,
+    case: usize,
+    cancel: &'a AtomicBool,
+    last_novel: usize,
+}
+
+impl Output for AheadOut<'_> {
+    fn line(&mut self, s: &str) {
+        let _ = self.tx.send(Ahead::Line(self.case, false, s.to_string()));
+    }
+    fn error(&mut self, s: &str) {
+        let _ = self.tx.send(Ahead::Line(self.case, true, s.to_string()));
+    }
+    fn schedule_novel(&mut self, schedule: usize) {
+        self.last_novel = self.last_novel.max(schedule);
+    }
+    fn cancelled(&mut self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+/// Explores the test cases of `cfgs`, each set up as for [`testing_process`], side by
+/// side on up to `workers` of `threads`, each with one engine worker and its own time
+/// limit, but no early stop for coverage ([`CheckConfig::time_share`] is only a limit
+/// here). [`finish_explored`] then reports each, in order, as [`testing_process`] would.
+/// One engine worker per test case makes its schedules depend only on its seed, so with
+/// a schedule count ([`CheckConfig::iterations`]) the results do not depend on `workers`.
+pub fn explore_side_by_side(
+    host: &mut dyn Host,
+    loaded: &Loaded,
+    cfgs: &[CheckConfig],
+    workers: usize,
+    threads: Threads,
+) -> Result<Vec<Explored>, Exit> {
+    // seeds in the order `testing_process` would draw them; the test case named exactly,
+    // as [`finish_explored`] announces it, so its console lines keep their order
+    let mut starts = Vec::with_capacity(cfgs.len());
+    for cfg in cfgs {
+        let seed = cfg.seed.unwrap_or_else(|| host.random_seed());
+        let exact = loaded.analysis.program.test_cases().into_iter().find(|t| t.name == cfg.test_case_name);
+        let tc = match exact {
+            Some(tc) => tc,
+            // the error `testing_process` would report
+            None => select_test_case(host, loaded, &cfg.test_case_name)?,
+        };
+        starts.push(CaseStart { process_start: 0.0, opts: case_options(loaded, cfg, seed), tc });
+    }
+    let n = cfgs.len();
+    let prog = &loaded.analysis.program;
+    let opts: Vec<CheckerOptions> = starts.iter().map(|s| run_options(loaded, &s.opts)).collect();
+    let limits: Vec<Option<f64>> = cfgs.iter().map(|c| c.time_share.or(c.timeout.map(f64::from))).collect();
+    let next = AtomicUsize::new(0);
+    let cancel: Vec<AtomicBool> = (0..n).map(|_| AtomicBool::new(false)).collect();
+    let (tx, rx) = mpsc::channel();
+    let jobs: Vec<Job<'_>> = (0..workers.clamp(1, n.max(1)))
+        .map(|_| {
+            let tx = tx.clone();
+            let (next, cancel, starts, opts) = (&next, &cancel, &starts, &opts);
+            Box::new(move || loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= n {
+                    break;
+                }
+                let _ = tx.send(Ahead::Started(i));
+                let checker =
+                    if cfgs[i].code_coverage { Checker::with_code_coverage(prog) } else { Checker::new(prog) };
+                let mut out = AheadOut { tx: tx.clone(), case: i, cancel: &cancel[i], last_novel: 0 };
+                let part = checker.explore(&starts[i].tc, &opts[i], &WorkerPool::new(1), 0, &mut out);
+                let _ = tx.send(Ahead::Done(i, Box::new(part), out.last_novel));
+            }) as Job<'_>
+        })
+        .collect();
+    drop(tx);
+    let mut lines: Vec<Vec<(bool, String)>> = vec![Vec::new(); n];
+    let mut parts: Vec<Option<(Result<Exploration, String>, usize)>> = (0..n).map(|_| None).collect();
+    let (mut started, mut elapsed) = (vec![None; n], vec![0.0; n]);
+    let mut memory_stops = vec![None; n];
+    let mut memory = MemoryGuard::default();
+    let mut main = || loop {
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(Ahead::Started(i)) => started[i] = Some(host.now()),
+            Ok(Ahead::Line(i, error, s)) => lines[i].push((error, s)),
+            Ok(Ahead::Done(i, part, last_novel)) => {
+                elapsed[i] = started[i].map_or(0.0, |at| host.now() - at);
+                parts[i] = Some((*part, last_novel));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        let now = host.now();
+        let memory_stop = memory.check(&*host);
+        let running =
+            (0..n).filter(|&i| started[i].is_some() && parts[i].is_none() && !cancel[i].load(Ordering::Relaxed));
+        for i in running.collect::<Vec<_>>() {
+            if memory_stop.is_some() {
+                memory_stops[i] = memory_stop;
+                cancel[i].store(true, Ordering::Relaxed);
+            } else if limits[i].zip(started[i]).is_some_and(|(limit, at)| now >= at + limit) {
+                cancel[i].store(true, Ordering::Relaxed);
+            }
+        }
+    };
+    (threads.run)(jobs, &mut main);
+    Ok(starts
+        .into_iter()
+        .zip(lines)
+        .zip(parts)
+        .zip(memory_stops.into_iter().zip(elapsed))
+        .map(|(((start, lines), part), (memory_stop, elapsed))| {
+            let (part, last_novel) = part.expect("every test case reports");
+            Explored { start, lines, part, last_novel, memory_stop, elapsed }
+        })
+        .collect())
+}
+
+/// Reports a test case [`explore_side_by_side`] explored, with `cfg` it was set up with:
+/// the console lines and files [`testing_process`] would have written.
+pub fn finish_explored(
+    host: &mut dyn Host,
+    loaded: &Loaded,
+    cfg: &CheckConfig,
+    explored: Explored,
+) -> Result<CaseOutcome, Exit> {
+    let Explored { mut start, lines, part, last_novel, memory_stop, elapsed } = explored;
+    host.out_line(&format!(".. Test case :: {}", start.tc.name));
+    // its time is its own exploration's, not the wait for the test cases before it
+    start.process_start = host.now() - elapsed;
+    let prog = &loaded.analysis.program;
+    let checker = if cfg.code_coverage { Checker::with_code_coverage(prog) } else { Checker::new(prog) };
+    let opts = run_options(loaded, &start.opts);
+    let mut announced = Lines::default();
+    let announce = checker.announce(&start.tc, &opts, &mut announced);
+    for l in announced.0 {
+        host.out_line(&l);
+    }
+    let res = announce.and(part).map(|part| checker.finish(&start.tc, &opts, vec![part]));
+    for (error, l) in lines {
+        if error {
+            engine_error(host, &l);
+        } else {
+            host.out_line(&l);
+        }
+    }
+    let res = res.map_err(|e| report_and_exit(host, &e))?;
+    finish_case(
+        host,
+        loaded,
+        cfg,
+        start,
+        EngineRun { res, workers: 1, plateaued: false, memory_stop, last_novel, elapsed },
+    )
+}
+
+/// Engine output kept as lines.
+#[derive(Default)]
+struct Lines(Vec<String>);
+
+impl Output for Lines {
+    fn line(&mut self, s: &str) {
+        self.0.push(s.to_string());
+    }
+    fn error(&mut self, s: &str) {
+        self.0.push(s.to_string());
+    }
 }
 
 /// The trace file index: one more than the largest `<name>_<n>_<index>` already present.

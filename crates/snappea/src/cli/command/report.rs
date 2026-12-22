@@ -775,6 +775,9 @@ pub(in crate::cli) fn failure_recap(code: i32, result: &Value, mutation_failed: 
             part("undetected mutants", sites, 0)
         });
     }
+    if summary["outer_bound_reached"] == true {
+        parts.push(format!("a time or memory limit reached before --schedules {}", summary["schedules"]));
+    }
     if parts.is_empty() {
         return None;
     }

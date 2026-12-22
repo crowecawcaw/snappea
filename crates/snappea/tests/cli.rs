@@ -230,8 +230,8 @@ fn command_line_errors_exit_with_2() {
 #[test]
 fn native_scheduling_controls_are_removed_and_compat_keeps_them() {
     let mut h = host();
+    // `--schedules` stays: a schedule budget, not a scheduling control (see cli_schedules.rs)
     for option in [
-        "--schedules",
         "--strategy",
         "--exhaustive",
         "--max-steps",

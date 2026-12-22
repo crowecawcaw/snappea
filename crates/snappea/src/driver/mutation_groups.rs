@@ -53,15 +53,27 @@ impl Behavior {
     }
 }
 
-/// The behaviors of `prog`'s schedules of `tc`, or `None` when the run could not finish
-/// before the deadline.
-fn behaviors(prog: &Program, tc: &TestCase, opts: &CheckerOptions, out: &mut Deadline) -> Option<BTreeSet<Behavior>> {
+/// Why [`behaviors`] has none.
+enum NoBehaviors {
+    /// The deadline came first.
+    Cancelled,
+    /// The checker could not run the test case, or recorded no coverage.
+    Failed,
+}
+
+/// The behaviors of `prog`'s schedules of `tc`.
+fn behaviors(
+    prog: &Program,
+    tc: &TestCase,
+    opts: &CheckerOptions,
+    out: &mut Deadline,
+) -> Result<BTreeSet<Behavior>, NoBehaviors> {
     let checker = Checker::with_code_coverage(prog);
-    let res = checker.check(tc, opts, out).ok()?;
+    let res = checker.check(tc, opts, out).map_err(|_| NoBehaviors::Failed)?;
     if res.cancelled {
-        return None;
+        return Err(NoBehaviors::Cancelled);
     }
-    let info = res.coverage?;
+    let info = res.coverage.ok_or(NoBehaviors::Failed)?;
     let tables = checker.coverage_tables();
     let node: FxHashMap<u32, StateId> =
         (0..prog.states.len() as u32).map(|i| (tables.plain(StateId(i)), StateId(i))).collect();
@@ -76,13 +88,14 @@ fn behaviors(prog: &Program, tc: &TestCase, opts: &CheckerOptions, out: &mut Dea
             found.insert(Behavior::Handles(s, EventId(e)));
         }
     }
-    Some(found)
+    Ok(found)
 }
 
 /// Groups the undetected mutants `candidates` (each with the test cases that ran it) by
 /// a behavior they stop (see the module comment). A mutant that stops nothing, or
-/// nothing another one stops, is left out. Empty when the deadline comes first: a partial
-/// grouping would hide which survivors share a cause.
+/// nothing another one stops, is left out. `None` when the deadline comes first, and
+/// empty when the checker cannot run a test case: a partial grouping would hide which
+/// survivors share a cause.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn group(
     host: &dyn Host,
@@ -92,9 +105,9 @@ pub(super) fn group(
     candidates: &[(usize, &[String])],
     passed: &[(TestCase, Hits)],
     opts: &[CheckerOptions],
-) -> Vec<SurvivorGroup> {
+) -> Option<Vec<SurvivorGroup>> {
     if candidates.len() < 2 {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let mut out = Deadline { host, deadline };
     let run_opts = |t: usize, seed: u32| CheckerOptions {
@@ -115,7 +128,11 @@ pub(super) fn group(
         let tc = &passed[t].0;
         let a = behaviors(prog, tc, &run_opts(t, opts[t].seed), &mut out);
         let b = behaviors(prog, tc, &run_opts(t, opts[t].seed.wrapping_add(1)), &mut out);
-        let (Some(a), Some(b)) = (a, b) else { return Vec::new() };
+        let (a, b) = match (a, b) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(NoBehaviors::Cancelled), _) | (_, Err(NoBehaviors::Cancelled)) => return None,
+            _ => return Some(Vec::new()),
+        };
         base.insert(t, a.intersection(&b).copied().collect());
     }
     let mut lost: Vec<(usize, BTreeSet<Behavior>)> = Vec::new();
@@ -123,8 +140,10 @@ pub(super) fn group(
         let changed = mutation::apply(prog, &mutants[i]);
         let mut stopped = BTreeSet::new();
         for t in tests.iter().filter_map(index) {
-            let Some(seen) = behaviors(&changed, &passed[t].0, &run_opts(t, opts[t].seed), &mut out) else {
-                return Vec::new();
+            let seen = match behaviors(&changed, &passed[t].0, &run_opts(t, opts[t].seed), &mut out) {
+                Ok(seen) => seen,
+                Err(NoBehaviors::Cancelled) => return None,
+                Err(NoBehaviors::Failed) => return Some(Vec::new()),
             };
             stopped.extend(base[&t].difference(&seen).copied());
         }
@@ -167,5 +186,5 @@ pub(super) fn group(
             tests: tests.into_iter().collect(),
         });
     }
-    groups
+    Some(groups)
 }

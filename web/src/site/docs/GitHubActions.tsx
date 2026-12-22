@@ -100,6 +100,38 @@ jobs:
       </section>
 
       <section>
+        <h2 id="same-result">Same result on every host</h2>
+        <p>
+          A time budget makes the result depend on the runner: a slower or busier machine explores fewer schedules,
+          so a check can pass on one run and fail on the next with no change to the model. The number of CPU cores
+          changes which schedules are explored too. For a gate that gives the same result on every runner and on a
+          developer's machine, fix the seed and the schedule count:
+        </p>
+        <Code lang="yaml">{`
+      - name: Check the model
+        run: snappea check --seed 1 --schedules 2000 --timeout 10m --mutation-timeout 30m
+`}</Code>
+        <ul>
+          <li>
+            <b>Seed and count.</b> <code>--schedules</code> explores that many schedules per test case on one worker,
+            and gives each mutant that many on each test case that runs its code. With a fixed <code>--seed</code>{" "}
+            the same commit gives the same result anywhere; extra cores check test cases side by side.
+          </li>
+          <li>
+            <b>Outer bound only.</b> <code>--timeout</code> and <code>--mutation-timeout</code> no longer set how much
+            is explored; they stop a run that takes far too long. Reaching one fails the check, and JSON says so in{" "}
+            <code>summary.outer_bound_reached</code>. Set them well above a normal run, so that only a hung or
+            overloaded runner reaches them.
+          </li>
+          <li>
+            <b>Picking the count.</b> Run once with a time budget and read each test case's <code>schedules</code> in
+            the <code>--json</code> output, then pick a count the runner finishes comfortably. Raise it with the model,
+            in a commit.
+          </li>
+        </ul>
+      </section>
+
+      <section>
         <h2 id="expected-bugs">Test cases that should fail</h2>
         <p>
           A model often keeps a test case for a design you rejected, to show why. Name the test cases that should pass
