@@ -104,6 +104,7 @@ pub(in crate::cli) fn lint(args: &[String], host: &mut dyn Host) -> i32 {
 pub(in crate::cli) const CHECK_OPTS: &[Opt] = &[
     flag("inspect-trace", None),
     value("timeout", None),
+    value("schedules", None),
     value("workers", Some('j')),
     value("seed", None),
     value("expect-bug-seeds", None),
@@ -146,13 +147,18 @@ pub(in crate::cli) fn check(args: &[String], host: &mut dyn Host) -> i32 {
         Ok(p) => p,
         Err(m) => return usage_error(host, &m, Some("check")),
     };
-    let mutation = match mutation_timeout(&parsed, MUTATION_TIMEOUT) {
-        Ok(t) => t,
-        Err(m) => return usage_error(host, &m, Some("check")),
+    let mutation = if parsed.has("no-mutation") {
+        if parsed.get("mutation-timeout").is_some() {
+            return usage_error(host, "use only one of '--no-mutation' and '--mutation-timeout'", Some("check"));
+        }
+        Mutation::Off
+    } else {
+        match mutation_timeout(&parsed, MUTATION_TIMEOUT, &cfg) {
+            Ok(limit) => Mutation::After(limit),
+            Err(m) => return usage_error(host, &m, Some("check")),
+        }
     };
-    with_output(host, &parsed, "check", |host| {
-        run_check(host, cfg, suite, &patterns, parsed.get("latency"), Mutation::After(mutation))
-    })
+    with_output(host, &parsed, "check", |host| run_check(host, cfg, suite, &patterns, parsed.get("latency"), mutation))
 }
 
 /// Default time limit of `check mutation`, in seconds.
@@ -177,8 +183,8 @@ pub(in crate::cli) fn mutation(args: &[String], host: &mut dyn Host) -> i32 {
         Ok(p) => p,
         Err(m) => return usage_error(host, &m, CMD),
     };
-    let limit = match mutation_timeout(&parsed, MUTATION_ONLY_TIMEOUT) {
-        Ok(t) => t.expect("--no-mutation is rejected above"),
+    let limit = match mutation_timeout(&parsed, MUTATION_ONLY_TIMEOUT, &cfg) {
+        Ok(t) => t,
         Err(m) => return usage_error(host, &m, CMD),
     };
     with_output(host, &parsed, "check mutation", |host| {
@@ -186,23 +192,24 @@ pub(in crate::cli) fn mutation(args: &[String], host: &mut dyn Host) -> i32 {
     })
 }
 
-/// Whether and how a check runs mutation testing (time limits in seconds).
+/// Whether and how a check runs mutation testing, with its time limit in seconds
+/// (`None`: none, with `--schedules` and no `--mutation-timeout`).
 #[derive(Debug, Clone, Copy)]
 pub(in crate::cli) enum Mutation {
-    /// After the check's report, unless `None` (`--no-mutation`).
+    /// Not at all (`--no-mutation`).
+    Off,
+    /// After the check's report.
     After(Option<u32>),
     /// `check mutation`: instead of the coverage and scenario reports.
-    Only(u32),
+    Only(Option<u32>),
 }
 
-/// The time limit for mutation testing in seconds (`default` without
-/// `--mutation-timeout`), `None` to skip it.
-pub(in crate::cli) fn mutation_timeout(a: &Args, default: u32) -> Result<Option<u32>, String> {
-    match (a.has("no-mutation"), a.get("mutation-timeout")) {
-        (true, Some(_)) => Err("use only one of '--no-mutation' and '--mutation-timeout'".into()),
-        (true, None) => Ok(None),
-        (false, None) => Ok(Some(default)),
-        (false, Some(t)) => match parse_duration(t) {
+/// The time limit for mutation testing in seconds: `--mutation-timeout`, else `default`,
+/// or with a schedule count (`--schedules`) none, since the count bounds the run.
+pub(in crate::cli) fn mutation_timeout(a: &Args, default: u32, cfg: &CheckConfig) -> Result<Option<u32>, String> {
+    match a.get("mutation-timeout") {
+        None => Ok((cfg.iterations == 0).then_some(default)),
+        Some(t) => match parse_duration(t) {
             Some(t) => Ok(Some(t)),
             None => Err(format!("bad duration '{}' (examples: 90, 90s, 5m, 1h)", t)),
         },
@@ -220,6 +227,18 @@ pub(in crate::cli) fn check_config(
         cfg.timeout =
             Some(parse_duration(t).ok_or_else(|| format!("bad duration '{}' (examples: 90, 90s, 5m, 1h)", t))?);
         suite.budget = None;
+    }
+    if let Some(n) = uint(a, "schedules")? {
+        if n == 0 {
+            return Err("'--schedules' needs at least 1 schedule per test case".into());
+        }
+        // the count bounds each test case; a time limit is only an outer bound, if given
+        cfg.iterations = n;
+        suite.budget = None;
+        suite.side_by_side = true;
+        if a.get("timeout").is_none() {
+            cfg.timeout = None;
+        }
     }
     cfg.workers = match uint(a, "workers")? {
         Some(0) => return Err("'--workers' needs at least 1 worker".into()),
@@ -349,8 +368,8 @@ pub(in crate::cli) fn run_check(
     // A payload field no spec reads is judged by mutation testing, when it runs: a wrong
     // value is sent, and only one no test case notices is reported (as an undetected mutant).
     let mutation_runs = match mutation {
-        Mutation::After(None) => false,
-        Mutation::After(Some(_)) => selected_tests.len() == all_tests.len(),
+        Mutation::Off => false,
+        Mutation::After(_) => selected_tests.len() == all_tests.len(),
         Mutation::Only(_) => true,
     };
     let funs = crate::checker::mutation::mutable_funs(prog, &selected_tests, &drivers);
@@ -415,6 +434,7 @@ pub(in crate::cli) fn run_check(
         positive_design: &positive_design,
         details: !only && lint_failed.is_none(),
         budget: suite.budget,
+        side_by_side: suite.side_by_side,
     };
     let SuiteState {
         failed,
@@ -634,7 +654,7 @@ pub(in crate::cli) fn run_check(
     if coverage_warned {
         skipped.push("required coverage (--warn coverage reported gaps as warnings)");
     }
-    if matches!(mutation, Mutation::After(None)) && failed == 0 && lint_failed.is_none() {
+    if matches!(mutation, Mutation::Off) && failed == 0 && lint_failed.is_none() {
         skipped.push("mutation testing (--no-mutation)");
     }
     let (mutation, undetected, untested) = mutation_phase(
@@ -678,6 +698,22 @@ pub(in crate::cli) fn run_check(
     }
     summary["scenario_gaps"] = json!(scenario_gaps.len());
     summary["lint_failed"] = json!(lint_failed.is_some());
+    // with a schedule count, a time or memory limit that stopped a search first: the
+    // result then depends on the host
+    let outer_bounds = outer_bounds(&cfg, &cases, &mutation);
+    if cfg.iterations > 0 {
+        summary["schedules"] = json!(cfg.iterations);
+        summary["outer_bound_reached"] = json!(!outer_bounds.is_empty());
+        summary["outer_bounds"] = json!(outer_bounds);
+        if !outer_bounds.is_empty() && matches!(summary["status"].as_str(), Some("passed" | "search_incomplete")) {
+            summary["status"] = json!("outer_bound_reached");
+            summary["message"] = json!(format!(
+                "A time or memory limit stopped {} before --schedules {}",
+                outer_bound_names(&outer_bounds),
+                cfg.iterations
+            ));
+        }
+    }
     if let Some(lint) = &lint_failed {
         if failed == 0 {
             summary["status"] = json!("lint_failed");
@@ -780,6 +816,15 @@ pub(in crate::cli) fn run_check(
             "Test expectations met in {}{}; mutation testing skipped: no passing positive test case.",
             elapsed, memory
         )
+    } else if failed == 0 && !outer_bounds.is_empty() && !mutation_failed && !coverage_failed {
+        format!(
+            "Outer bound reached in {}{}: a time or memory limit stopped {} before --schedules {}, so the result depends on this host. Raise --timeout or --mutation-timeout, or lower --schedules.{}",
+            elapsed,
+            memory,
+            outer_bound_names(&outer_bounds),
+            cfg.iterations,
+            if only { String::new() } else { format!(" Output: {}/", out) }
+        )
     } else if only && failed == 0 {
         match undetected {
             0 if !untested.any() && mutation["mutants"].as_u64() == Some(0) => format!(
@@ -866,13 +911,70 @@ pub(in crate::cli) fn run_check(
         result["coverage_exemptions"] = json!(broad_exemptions);
         result["scenarios"] = scenarios.iter().map(|a| serde_json::from_str::<Value>(&a.to_json()).unwrap()).collect();
     }
-    let code = if failed > 0 || coverage_failed || mutation_failed { BUG } else { OK };
+    let code = if failed > 0 || coverage_failed || mutation_failed || !outer_bounds.is_empty() { BUG } else { OK };
     let (code, result) = with_lint_failure(code, result, failed, lint_failed.as_deref());
     // Last, so `tail` and `grep ^error` keep it.
     if let Some(recap) = failure_recap(code, &result, mutation_failed) {
         con.inner.out_line(&recap);
     }
     Ok((code, result))
+}
+
+/// With a schedule count (`--schedules`), what a time or memory limit stopped before the
+/// count did: each test case (from its JSON result `cases`) and mutation testing (its
+/// JSON result `mutation`). Empty without a schedule count, where the limits are budgets.
+pub(in crate::cli) fn outer_bounds(cfg: &CheckConfig, cases: &[Value], mutation: &Value) -> Vec<Value> {
+    if cfg.iterations == 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<Value> = cases
+        .iter()
+        .filter_map(|c| {
+            let limit = if c.get("memory_limit_reached").is_some() {
+                "memory"
+            } else if c["time_limit_reached"] == true {
+                "--timeout"
+            } else {
+                return None;
+            };
+            let mut bound = json!({"test_case": c["name"], "limit": limit, "schedules": c["schedules"]});
+            if let Some(seed) = c.get("seed") {
+                bound["seed"] = seed.clone();
+            }
+            Some(bound)
+        })
+        .collect();
+    if mutation["outer_bound_reached"] == true {
+        let mut stopped = Vec::new();
+        if mutation["time_limit_reached"] == true {
+            stopped.push("mutants");
+        }
+        if mutation["unchanged_search_cut"].as_array().is_some_and(|a| !a.is_empty()) {
+            stopped.push("unchanged_search");
+        }
+        if mutation["grouping_cut"] == true {
+            stopped.push("grouping");
+        }
+        out.push(json!({"mutation": stopped, "limit": "--mutation-timeout"}));
+    }
+    out
+}
+
+/// What [`outer_bounds`] lists, for the console: `tcA (--timeout), mutation testing
+/// (--mutation-timeout)`.
+fn outer_bound_names(bounds: &[Value]) -> String {
+    bounds
+        .iter()
+        .map(|b| {
+            let what = match (b["test_case"].as_str(), b.get("seed")) {
+                (Some(name), Some(seed)) => format!("{name} [seed {seed}]"),
+                (Some(name), None) => name.to_string(),
+                (None, _) => "mutation testing".to_string(),
+            };
+            format!("{what} ({})", b["limit"].as_str().unwrap_or_default())
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// One check of a selected test case: an expected-bug test runs once per
@@ -930,6 +1032,8 @@ pub(in crate::cli) struct CaseContext<'a> {
     pub(in crate::cli) details: bool,
     /// Seconds the test cases share ([`SuiteConfig::budget`]).
     pub(in crate::cli) budget: Option<f64>,
+    /// See [`SuiteConfig::side_by_side`].
+    pub(in crate::cli) side_by_side: bool,
 }
 
 /// What the test cases of a run found, together.
@@ -958,7 +1062,7 @@ pub(in crate::cli) struct SuiteState {
 }
 
 /// Checks each planned case with its share of the budget, printing a line or a report per
-/// case. Leaves `cfg`'s seed and bug limit as it found them.
+/// case. Leaves `cfg`'s seed, bug limit and workers as it found them.
 pub(in crate::cli) fn run_cases(
     con: &mut Quiet,
     cfg: &mut CheckConfig,
@@ -971,22 +1075,57 @@ pub(in crate::cli) fn run_cases(
     // The driver-limits hint is the same for every test case; say it once per run.
     let mut driver_hint_shown = false;
     let check_start = con.inner.now();
-    let (base_seed, base_max_bugs) = (cfg.seed, cfg.max_bugs);
-    for (i, PlannedCase { name, seed, expects_bug }) in planned.into_iter().enumerate() {
-        cfg.test_case_name = name;
-        cfg.seed = seed.or(base_seed);
-        cfg.seed_artifact = seed;
-        // the shared budget left, split between the test cases left
-        cfg.time_share = ctx.budget.map(|b| {
-            let left = b - (con.inner.now() - check_start);
-            (left / (n - i) as f64).max(MIN_SHARE)
-        });
+    let (base_seed, base_max_bugs, base_workers) = (cfg.seed, cfg.max_bugs, cfg.workers);
+    // one engine worker per test case: its schedules then depend only on its seed
+    if ctx.side_by_side {
+        cfg.workers = Some(1);
+    }
+    let set_case = |cfg: &mut CheckConfig, i: usize, case: &PlannedCase, time_share: Option<f64>| {
+        cfg.test_case_name = case.name.clone();
+        cfg.seed = case.seed.or(base_seed);
+        cfg.seed_artifact = case.seed;
+        cfg.time_share = time_share;
         cfg.progress = cfg.progress.map(|_| Position { test: i + 1, tests: n });
         // an expected-bug test passes on its first matching bug: searching on would only
         // spend the budget the other test cases share
-        cfg.max_bugs = if expects_bug { 1 } else { base_max_bugs };
-        check::set_output_directory(con, cfg)?;
-        let case = check::testing_process(con, ctx.loaded, cfg)?;
+        cfg.max_bugs = if case.expects_bug { 1 } else { base_max_bugs };
+    };
+    // test cases explored side by side, reported below in order (not with -v, which
+    // streams every schedule's log)
+    let threads = con.inner.threads().filter(|_| ctx.side_by_side && ctx.budget.is_none() && !cfg.verbose);
+    let at_once = threads.map_or(1, |t| base_workers.unwrap_or(t.available)).min(n);
+    let mut explored = match threads.filter(|_| at_once > 1) {
+        Some(threads) => {
+            let mut cfgs = Vec::with_capacity(n);
+            for (i, case) in planned.iter().enumerate() {
+                let mut c = cfg.clone();
+                set_case(&mut c, i, case, None);
+                cfgs.push(c);
+            }
+            let explored = check::explore_side_by_side(con, ctx.loaded, &cfgs, at_once, threads)?;
+            Some(cfgs.into_iter().zip(explored))
+        }
+        None => None,
+    };
+    for (i, planned_case) in planned.iter().enumerate() {
+        let seed = planned_case.seed;
+        let case = match explored.as_mut().and_then(Iterator::next) {
+            Some((case_cfg, explored)) => {
+                *cfg = case_cfg;
+                check::set_output_directory(con, cfg)?;
+                check::finish_explored(con, ctx.loaded, cfg, explored)?
+            }
+            None => {
+                // the shared budget left, split between the test cases left
+                let time_share = ctx.budget.map(|b| {
+                    let left = b - (con.inner.now() - check_start);
+                    (left / (n - i) as f64).max(MIN_SHARE)
+                });
+                set_case(cfg, i, planned_case, time_share);
+                check::set_output_directory(con, cfg)?;
+                check::testing_process(con, ctx.loaded, cfg)?
+            }
+        };
         let tc = ctx.all_tests.iter().find(|t| t.name == case.test_case).unwrap();
         let intent = crate::driver::lint::intent(prog, tc, ctx.intents);
         let expected = intent.and_then(|i| i.expected_bug.as_deref());
@@ -1140,6 +1279,7 @@ pub(in crate::cli) fn run_cases(
     }
     cfg.seed = base_seed;
     cfg.max_bugs = base_max_bugs;
+    cfg.workers = base_workers;
     cfg.seed_artifact = None;
     Ok(st)
 }
@@ -1169,7 +1309,7 @@ pub(in crate::cli) fn mutation_phase(
     let mut undetected = 0;
     let mut untested = Untested::default();
     let json = match mutation {
-        Mutation::After(None) => json!({"skipped": "--no-mutation"}),
+        Mutation::Off => json!({"skipped": "--no-mutation"}),
         // a test case that failed leaves lint as the next thing to fix; mutation testing
         // still runs after a lint failure, since its findings are independent of lint's
         _ if lint_failed && failed > 0 => json!({"skipped": LINT_SKIP}),
@@ -1192,11 +1332,11 @@ pub(in crate::cli) fn mutation_phase(
             json!({"skipped": "a test case failed", "unexpected_failures": unexpected_failures})
         }
         // a test case that was not selected may be the one that detects a mutant
-        Mutation::After(Some(_)) if partial_selection => {
+        Mutation::After(_) if partial_selection => {
             skipped.push("mutation testing (only some test cases were selected)");
             json!({"skipped": "only some test cases were selected"})
         }
-        Mutation::After(Some(limit)) | Mutation::Only(limit) => {
+        Mutation::After(limit) | Mutation::Only(limit) => {
             let suppressed = ctx.loaded.linter.mutation_suppressions(&ctx.loaded.sources.map);
             let report = crate::driver::mutation::run(
                 con,
@@ -1207,7 +1347,7 @@ pub(in crate::cli) fn mutation_phase(
                 coverage_suppressions,
                 ctx.drivers,
                 unread,
-                f64::from(limit),
+                limit.map(f64::from),
                 only,
                 suite.gates.strict,
             );

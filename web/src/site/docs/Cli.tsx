@@ -186,6 +186,29 @@ snappea check [SOURCE...] [TEST...] [options]
       </section>
 
       <section>
+        <h2 id="same-result">Same result on every host</h2>
+        <p>
+          Time budgets make results depend on the host. <code>--timeout</code>, the shared default budget, the early
+          stop once coverage stops growing and <code>--mutation-timeout</code> all measure time, so a slower or busier
+          machine explores fewer schedules and can report a different verdict, coverage gap or mutant. The worker count
+          changes which schedules are explored too.
+        </p>
+        <Code lang="text">{`
+snappea check --seed 1 --schedules 2000 --timeout 10m --mutation-timeout 30m
+`}</Code>
+        <p>
+          <code>--schedules N</code> explores a fixed number of schedules per test case, and gives each mutant up to N
+          schedules on each test case that runs its code. With a fixed <code>--seed</code> the result is the same on
+          every host and at any <code>-j</code>: each test case runs on one worker, and <code>-j</code> checks test
+          cases side by side. <code>--timeout</code> and <code>--mutation-timeout</code> are then only outer bounds
+          (none without them). Reaching one fails the check, since the result would again depend on the host; JSON
+          reports it as <code>summary.outer_bound_reached</code>. See{" "}
+          <a href={`${BLOB}/docs/checking-models.md#same-result-on-every-host`}>same result on every host</a> in the
+          checking reference.
+        </p>
+      </section>
+
+      <section>
         <h2 id="replay">snappea replay</h2>
         <Code lang="text">{`
 snappea replay <FILE.schedule> [SOURCE...] [--test <NAME>] [-v]
