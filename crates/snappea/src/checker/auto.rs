@@ -21,9 +21,10 @@ const RESUME_COST: u64 = 16;
 /// seconds, instead of about 2,400; at 8 the benchmark's safe cases run 1% more schedules.
 const SAMPLE_FLOOR: usize = 8;
 const MAX_WORK: u64 = 16_384;
+const OUT_OF_WORK: &str = "exhaustive work limit reached without enough convergence";
 const SMALL_FRONTIER: usize = 256;
 const LOOKAHEAD_WORK: u64 = 4 * WINDOW;
-/// Distinct states at which a worker's exhaustive search hands off to sampling.
+/// Distinct states at which a part's exhaustive search hands off to sampling.
 pub(super) const MAX_STATES: usize = 1_000_000;
 const MAX_ALTERNATIVES: usize = 1_000_000;
 
@@ -62,16 +63,21 @@ pub(crate) struct AutoStrategy {
     interruption_reason: Option<&'static str>,
     schedules: usize,
     complete: bool,
-    /// This worker explores part of a split search: when its part is done, it keeps
-    /// looking for bugs with feedback until the other parts are done too, and leaves
-    /// its unused exhaustive work to workers whose parts are larger.
-    split: Option<std::sync::Arc<super::exhaustive::Shared>>,
+    /// This is part of a split search: when its part is done, it keeps looking for bugs with
+    /// feedback until the other parts are done too, and leaves its unused exhaustive work
+    /// to parts that are larger. It decides to give up only between rounds, once it is
+    /// known whether another part left enough.
+    split: bool,
+    /// Exhaustive work for the other parts, since the last round.
+    spare_work: u64,
+    /// The split of an exhaustive search that is over, until its states are shared.
+    unshared: Option<Split>,
     /// The record of the state graph of a completed part of a split search, kept for the
     /// fair-cycle analysis once every part is done.
     graph: Option<super::fairness::LiveGraph>,
 }
 impl AutoStrategy {
-    /// `exhaustive` starts with exhaustive search, of this worker's part of the tree
+    /// `exhaustive` starts with exhaustive search, of one part of the tree
     /// when `split` is given. `frontier` turns on frontier guidance in the portfolio.
     pub(crate) fn new(
         seed: u32,
@@ -82,14 +88,14 @@ impl AutoStrategy {
         split: Option<Split>,
         frontier: bool,
     ) -> Self {
-        let shared = split.as_ref().map(|s| s.shared_state());
-        let workers = split.as_ref().map_or(1, |s| s.workers());
+        let is_split = split.is_some();
+        let parts = split.as_ref().map_or(1, |s| s.parts());
         Self {
             dfs: exhaustive.then(|| {
                 let rng = Rc::new(RefCell::new(RandomValueGenerator::new(seed)));
                 let mut dfs = ExhaustiveStrategy::new(unfair_steps, Some(rng));
                 if has_hot {
-                    dfs = dfs.with_live_graph(super::fairness::RECORD_BUDGET / workers);
+                    dfs = dfs.with_live_graph(super::fairness::RECORD_BUDGET / parts);
                 }
                 match split {
                     Some(split) => dfs.with_split(split),
@@ -121,7 +127,9 @@ impl AutoStrategy {
             interruption_reason: None,
             schedules: 0,
             complete: false,
-            split: shared,
+            split: is_split,
+            spare_work: 0,
+            unshared: None,
             graph: None,
         }
     }
@@ -157,19 +165,14 @@ impl AutoStrategy {
             self.window_work += 1;
             self.executed += 1;
             let retained = dfs.retained_alternatives();
-            if self.work > self.work_deadline {
-                // work other workers of a split search did not need
-                let spare = self.split.as_ref().map_or(0, |s| s.take_spare_work(MAX_WORK));
-                self.work_deadline = self.work_deadline.saturating_add(spare);
-            }
             // Check before DFS materializes a potentially huge choice vector. Keep
             // DFS active until the schedule ends, so fairness and divergence describe
             // the schedule that actually ran.
             if self.interruption_reason.is_none() {
                 self.interruption_reason = if retained.saturating_add(alternatives) > MAX_ALTERNATIVES {
                     Some("retained alternative limit reached")
-                } else if self.work > self.work_deadline {
-                    Some("exhaustive work limit reached without enough convergence")
+                } else if self.work > self.work_deadline && !self.split {
+                    Some(OUT_OF_WORK)
                 } else {
                     None
                 };
@@ -178,12 +181,17 @@ impl AutoStrategy {
         }
         !self.interrupted
     }
+    fn end_search(&mut self) -> Option<ExhaustiveStrategy> {
+        let mut dfs = self.dfs.take()?;
+        self.unshared = dfs.take_split();
+        Some(dfs)
+    }
     fn park(&mut self, reason: &str) {
-        self.parked = self.dfs.take().and_then(|dfs| dfs.exhaustive_stats()).map(|stats| SearchStats {
+        self.parked = self.end_search().and_then(|dfs| dfs.exhaustive_stats()).map(|stats| SearchStats {
             finished: false,
             depth_bound_hits: self.dfs_bounds,
             auto_handoffs: vec![super::exhaustive::AutoHandoff {
-                worker: 1,
+                part: 1,
                 after_schedules: self.schedules,
                 choices: self.work,
                 reason: reason.into(),
@@ -202,7 +210,7 @@ impl Strategy for AutoStrategy {
         use super::strategy::ScheduleStep;
         let work = steps.len() as u64;
         // replaying the prefix would cross the work limit inside it: replay, to stop there
-        if self.probing || self.interrupted || self.work + work > self.work_deadline {
+        if self.probing || self.interrupted || (self.work + work > self.work_deadline && !self.split) {
             return false;
         }
         let operations = steps.iter().filter(|s| matches!(s, ScheduleStep::Operation(_))).count();
@@ -299,13 +307,13 @@ impl Strategy for AutoStrategy {
         let unrecorded = dfs.live_graph_unusable().map(str::to_string);
         if !more && stats.finished && self.dfs_bounds == 0 && unrecorded.is_none() && repeatable {
             self.complete = true;
-            let Some(shared) = &self.split else {
+            if !self.split {
                 return false;
-            };
-            shared.give_spare_work(self.work_deadline.saturating_sub(self.work));
+            }
+            self.spare_work += self.work_deadline.saturating_sub(self.work);
             self.parked = Some(SearchStats { depth_bound_hits: 0, ..stats });
             self.graph = dfs.take_live_graph();
-            self.dfs = None;
+            self.end_search();
             return true;
         }
         if !more || self.dfs_bounds > 0 || !repeatable {
@@ -344,11 +352,11 @@ impl Strategy for AutoStrategy {
                 // fluctuates. Renew the stall budget while that evidence continues;
                 // absolute state and retained-choice bounds still cap memory.
                 let renewed = self.work.saturating_add(MAX_WORK);
-                // the workers of a split search share one state cache, so its closure
-                // is evidence for all of them: a worker that has not seen any yet can
-                // draw on it instead of giving up
-                if let Some(shared) = &self.split {
-                    shared.give_spare_work(renewed.saturating_sub(self.work_deadline));
+                // the parts of a split search share the states they explored, so closure is
+                // evidence for all of them: a part that has not seen any yet can draw on
+                // it instead of giving up
+                if self.split {
+                    self.spare_work += renewed.saturating_sub(self.work_deadline);
                 }
                 self.work_deadline = renewed;
             }
@@ -512,6 +520,23 @@ impl Strategy for AutoStrategy {
     }
     fn search_complete(&self) -> bool {
         self.complete
+    }
+    fn share_states(&mut self) {
+        match (self.unshared.take(), &mut self.dfs) {
+            (Some(mut split), _) => split.share(),
+            (None, Some(dfs)) => dfs.share_states(),
+            (None, None) => {}
+        }
+    }
+    fn settle_work(&mut self) -> (u64, u64) {
+        let owed = if self.dfs.is_some() { self.work.saturating_sub(self.work_deadline) } else { 0 };
+        (std::mem::take(&mut self.spare_work), owed)
+    }
+    fn grant_work(&mut self, work: u64) {
+        self.work_deadline = self.work_deadline.saturating_add(work);
+        if self.split && self.dfs.is_some() && self.work > self.work_deadline {
+            self.park(OUT_OF_WORK);
+        }
     }
     fn exhausting(&self) -> bool {
         self.dfs.is_some() && !self.complete

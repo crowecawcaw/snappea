@@ -12,9 +12,10 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use crate::checker::code_coverage::{uncovered_lines, CodeMap, Hits, Scope, SHOWN_UNCOVERED};
+use crate::checker::effort::Effort;
 use crate::checker::runtime::StepBounds;
 use crate::checker::strategy::StrategyKind;
-use crate::driver::check::{self, CheckConfig, Gate, SuiteConfig};
+use crate::driver::check::{self, CheckConfig, Gate, StoppedBy, SuiteConfig};
 use crate::driver::progress::Position;
 use crate::driver::scenario;
 use crate::host::{full_path, Buffered, Color, Exit, Host, HostExt, ProgressView, Quiet, Stream};
@@ -103,35 +104,44 @@ Silence an intended finding in the source with a
 fails for one run.
 
 Examples:
-  snappea check                       # all test cases, sharing 10s
-  snappea check 'tcRetry*' --timeout 1m   # more search time on a few
+  snappea check                       # all test cases, medium effort
+  snappea check --effort low          # a faster look while editing
+  snappea check 'tcRetry*' --effort high   # search further on a few
   snappea check --warn lint           # explore with lint findings as warnings
   snappea check --strict              # also fail on low-priority mutants and lints
 
 Exploration:
-      --timeout <DURATION>  Time limit per test case (accepts 90s, 5m, 1h). Without it,
-                            the test cases share 10s, and each stops early once its
-                            coverage stops growing. Set it before trusting a pass
-                            on a large model.
+      --effort <LEVEL>      How far to search and to test mutants: low (while
+                            editing), medium (default; before finishing a change and
+                            in CI) or high (nightly, or for a critical design).
+                            A level is an amount of work, not of time: the result
+                            is the same on every machine, and small models end
+                            long before the limit at any level.
+      --timeout <DURATION>  Safety limit on the whole command (accepts 90s, 5m, 1h;
+                            default: none). A check that reaches it fails as
+                            unfinished. To search less or more, use --effort.
   -j, --workers <N>         Worker limit (default: one per CPU core). Lower it on
-                            shared machines.
-      --seed <N>            Seed for reproducible choices. Not needed to reproduce
-                            a bug: its .schedule replays exactly.
+                            shared machines. It changes the time, not the result.
+      --seed <N|random>     Explore other schedules (default: 1, so that a check
+                            repeats). `random` picks a seed and prints it, e.g. for
+                            a nightly run. Not needed to reproduce a bug: its
+                            .schedule replays exactly.
       --expect-bug-seeds <N,N,...>
                             Repeat declared expected-bug tests with 2–32 explicit seeds
                             (e.g. 1,2,3), and compare actual failure sites. Positive tests
                             still run once. Different sites are advisory; every seed
-                            must find its declared failure. --timeout applies per seed.
+                            must find its declared failure, with the full effort for each.
       --max-bugs <N>        Distinct failures to report per test case (default: 3).
                             After the first bug the search goes on, as long as that
-                            bug took (at least 1s, within the time limit), for
-                            failures of other specs or assertions. 1 stops at the
+                            bug took, within the effort limit, for failures of
+                            other specs or assertions. 1 stops at the
                             first bug, e.g. for the fastest red/green loop.
 
 Strategies are chosen automatically. A passing test case is `proved` when every
-schedule was checked. Otherwise its search `settled` (the second half found nothing
-new, so more time is not needed) or was `still finding new behavior` (run longer once,
-as the hint says, or shrink the test). `-v` adds schedule and worker counts.
+schedule was checked. Otherwise its search `settled` (most of it found nothing new, so
+more effort is not needed) or was `not settled` when it reached the effort limit. That
+passes too, with a hint: raise the effort or shrink the test. `-v` adds schedule counts,
+and explores each test case in one search, so its results differ from those without.
 
 Time (for models with timeouts or latency budgets):
       --latency <FILE>[:<PROFILE>]
@@ -149,7 +159,7 @@ What fails the check:
                             suppress findings before relying on the result.
       --deny <CHECK>        Fail on CHECK's findings, as by default. --deny mutation
                             (or all) also fails on mutants left untested, e.g. at
-                            the time limit: use it for a final check. When --warn
+                            the effort limit: use it for a final check. When --warn
                             and --deny name the same check (or all), the last one
                             wins.
       --strict              Also run the mutants that change only a value, and report
@@ -157,8 +167,6 @@ What fails the check:
                             that guards a critical design, not while iterating.
 
 Mutation testing:
-      --mutation-timeout <DURATION>
-                            Time limit for mutation testing (default: 30s)
       --no-mutation         Skip mutation testing. The run is then not a pass: check
                             again without it before finishing.
 
@@ -234,15 +242,15 @@ Use it to judge whether the specs are strong enough, e.g. as a CI gate. Unlike
 undetected (`--warn mutation` lists them without failing).
 
 Example:
-  snappea check mutation tcBank --mutation-timeout 10m
+  snappea check mutation tcBank --effort high
 
 Options:
-      --mutation-timeout <DURATION>
-                            Time limit for mutation testing (default: 5m)
-      --timeout <DURATION>  Time limit per test case for the first run (default: the
-                            test cases share 10s)
+      --effort <LEVEL>      low, medium (default) or high, as for `snappea check`.
+                            high also gives undetected mutants more schedules than
+                            those detected needed.
+      --timeout <DURATION>  Safety limit on the whole command (default: none)
   -j, --workers <N>         Worker limit (default: one per CPU core)
-      --seed <N>            Seed for reproducible choices
+      --seed <N|random>     Explore other schedules (default: 1)
       --expect-bug-seeds <N,N,...>  Repeat negative controls and compare failure sites
       --max-bugs <N>        Distinct failures per test case in the first run (default: 3);
                             mutants always stop at their first failure
@@ -258,10 +266,10 @@ Options:
 mutants; `allow mutation-nested[:<kind>]` before a handler, function or machine accepts
 the mutants inside it. See docs/checking-models.md.
 Exit status: 0 every mutant detected; 1 a mutant undetected, a mutant not tested (the
-time limit stopped it, or no passing test case ran its code) or a test case failed;
+effort limit stopped it, or no passing test case ran its code) or a test case failed;
 2 error, or blocking lint findings with no failed test case (mutation testing still
 runs then).
-Raise --mutation-timeout when mutants are not tested.
+Raise --effort when mutants are not tested.
 ";
 
 const REPLAY_HELP: &str = "\
@@ -806,13 +814,6 @@ mod tests {
     }
 
     #[test]
-    fn a_longer_timeout_is_suggested_only_up_to_a_minute() {
-        assert_eq!(longer_timeout(2.0), Some("30s"));
-        assert_eq!(longer_timeout(10.0), Some("1m"));
-        assert_eq!(longer_timeout(30.0), None);
-    }
-
-    #[test]
     fn unproved_names_what_settled_and_what_did_not() {
         assert_eq!(unproved(1, 0), "1 test case not proved: 1 settled");
         assert_eq!(unproved(3, 1), "3 test cases not proved: 2 settled, 1 not settled");
@@ -851,16 +852,21 @@ mod tests {
     }
 
     #[test]
-    fn automatic_defaults_and_timeout() {
-        let (mut cfg, mut suite) = (CheckConfig::snappea(), SuiteConfig::default());
-        assert_eq!(cfg.strategy, StrategyKind::Auto);
-        // the preset alone stops (library callers); the suite budget overrides it
-        assert_eq!(cfg.timeout.map(f64::from), suite.budget);
-        assert_eq!(suite.budget, Some(check::SUITE_BUDGET));
-        assert_eq!(cfg.iterations, 0);
-        let args = parse_args(&["--timeout".into(), "30s".into()], CHECK_OPTS).unwrap();
-        check_config(&args, &mut cfg, &mut suite).unwrap();
-        assert_eq!((cfg.timeout, suite.budget), (Some(30), None));
+    fn effort_seed_and_timeout() {
+        let config = |args: &[&str]| {
+            let args = parse_args(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), CHECK_OPTS).unwrap();
+            let (mut cfg, mut suite) = (CheckConfig::snappea(), SuiteConfig::default());
+            check_config(&args, &mut cfg, &mut suite).map(|_| (cfg, suite))
+        };
+        let (cfg, suite) = config(&[]).unwrap();
+        assert_eq!((suite.effort, cfg.search), (Effort::Medium, Effort::Medium.limits().test));
+        // a check repeats, and no clock ends it
+        assert_eq!((cfg.seed, cfg.timeout, cfg.iterations), (Some(1), None, 0));
+        let (cfg, suite) = config(&["--effort", "high", "--timeout", "30s", "--seed", "random"]).unwrap();
+        assert_eq!((suite.effort, cfg.search), (Effort::High, Effort::High.limits().test));
+        assert_eq!((cfg.seed, cfg.timeout), (None, Some(30)));
+        let error = config(&["--effort", "50"]).err().unwrap();
+        assert!(error.contains("low, medium, high"), "{error}");
     }
 
     #[test]
@@ -872,7 +878,7 @@ mod tests {
     }
 
     #[test]
-    fn check_summary_separates_check_outcomes_from_mutation_limits() {
+    fn check_summary_separates_check_outcomes() {
         let uncovered = crate::checker::code_coverage::Uncovered {
             file: "coverage.p".into(),
             line: 9,
@@ -880,21 +886,33 @@ mod tests {
             context: "Main.S, on ePing".into(),
             what: "if (x) never true".into(),
         };
-        let coverage = check_summary(0, 2, 0, true, 3, &[uncovered], true, (0, false), Untested::default(), &[]);
+        let coverage =
+            check_summary(0, 2, 0, None, true, 3, &[uncovered], Effort::Medium, (0, false), Untested::default(), &[]);
         assert_eq!(coverage["status"], "coverage_failed");
-        assert_eq!(coverage["message"], "Required coverage was not reached within the run budget (3 points)");
+        assert_eq!(coverage["message"], "Required coverage was not reached (3 points)");
         assert_eq!(coverage["uncovered"][0]["file"], "coverage.p");
-        assert_eq!(coverage["mutation_time_limit_reached"], true);
+        assert_eq!(coverage["mutation_effort_limit_reached"], false);
 
-        let failed = check_summary(1, 2, 0, false, 0, &[], false, (0, false), Untested::default(), &[]);
+        let failed = check_summary(1, 2, 0, None, false, 0, &[], Effort::Medium, (0, false), Untested::default(), &[]);
         assert_eq!(failed["status"], "tests_failed");
 
-        let incomplete = check_summary(0, 2, 1, false, 0, &[], false, (0, false), Untested::default(), &[]);
+        let incomplete =
+            check_summary(0, 2, 1, None, false, 0, &[], Effort::Medium, (0, false), Untested::default(), &[]);
         assert_eq!(incomplete["status"], "search_incomplete");
 
-        let passed = check_summary(0, 2, 0, false, 0, &[], false, (0, false), Untested::default(), &[]);
+        let passed = check_summary(0, 2, 0, None, false, 0, &[], Effort::Medium, (0, false), Untested::default(), &[]);
         assert_eq!(passed["status"], "passed");
         assert!(passed["note"].is_null());
+
+        // stopped from outside: neither a pass nor a bug
+        for stop in [StoppedBy::Timeout, StoppedBy::MemoryLimit] {
+            let cut =
+                check_summary(0, 2, 1, Some(stop), false, 0, &[], Effort::Medium, (0, false), Untested::default(), &[]);
+            assert_eq!(cut["status"], stop.name());
+            assert_eq!(cut["safety"]["status"], "incomplete", "{cut}");
+            let recap = failure_recap(1, &serde_json::json!({ "summary": cut }), false).unwrap();
+            assert!(recap.contains("not a bug in the model, and not a pass"), "{recap}");
+        }
     }
 
     #[test]
@@ -903,10 +921,11 @@ mod tests {
             0,
             1,
             0,
+            None,
             false,
             0,
             &[],
-            false,
+            Effort::Medium,
             (0, false),
             Untested::default(),
             &["mutation testing (--no-mutation)"],
@@ -917,7 +936,7 @@ mod tests {
             .unwrap()
             .starts_with("Not a full check: skipped mutation testing (--no-mutation)."));
 
-        let denied = check_summary(0, 1, 0, false, 0, &[], false, (2, true), Untested::default(), &[]);
+        let denied = check_summary(0, 1, 0, None, false, 0, &[], Effort::Medium, (2, true), Untested::default(), &[]);
         assert_eq!(denied["status"], "mutation_failed");
         // the message names no count: the JSON field has it
         assert_eq!(
@@ -928,20 +947,21 @@ mod tests {
         assert!(denied["note"].is_null(), "{}", denied["note"]);
 
         // undetected mutants reported as warnings (--warn mutation) keep their count and add no note
-        let weak = check_summary(0, 1, 0, false, 0, &[], false, (4, false), Untested::default(), &[]);
+        let weak = check_summary(0, 1, 0, None, false, 0, &[], Effort::Medium, (4, false), Untested::default(), &[]);
         assert_eq!(weak["status"], "passed");
         assert_eq!(weak["mutants_undetected"], 4);
         assert!(weak["note"].is_null(), "{}", weak["note"]);
 
         let untested = Untested { not_tested: 17, ..Untested::default() };
-        let unfinished = check_summary(0, 1, 0, false, 0, &[], true, (0, false), untested, &[]);
+        let unfinished = check_summary(0, 1, 0, None, false, 0, &[], Effort::Medium, (0, false), untested, &[]);
         assert_eq!(unfinished["mutants_not_tested"], 17);
         assert_eq!(unfinished["status"], "passed");
         assert!(unfinished["note"].as_str().unwrap().contains("17 mutants not tested"));
         // a gate that denies undetected mutants fails when it could not test them all
-        let gated = check_summary(0, 1, 0, false, 0, &[], true, (0, true), untested, &[]);
+        let gated = check_summary(0, 1, 0, None, false, 0, &[], Effort::Medium, (0, true), untested, &[]);
         assert_eq!(gated["status"], "mutation_incomplete");
-        assert!(gated["message"].as_str().unwrap().contains("17 mutants not tested before the time limit"));
-        assert!(gated["note"].as_str().unwrap().contains("--mutation-timeout"), "{}", gated["note"]);
+        assert!(gated["message"].as_str().unwrap().contains("17 mutants not tested"));
+        assert!(gated["note"].as_str().unwrap().contains("--effort high"), "{}", gated["note"]);
+        assert_eq!(gated["mutation_effort_limit_reached"], true);
     }
 }

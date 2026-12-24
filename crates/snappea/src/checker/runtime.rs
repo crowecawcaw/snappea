@@ -773,6 +773,8 @@ pub struct Runtime<'p> {
     pub(crate) peak_step_work: u64,
     /// Most events queued for one machine at once in this schedule.
     pub(crate) peak_inbox: usize,
+    /// What this schedule executed up to the running step, without a restored prefix.
+    executed: super::effort::Executed,
     /// Next cancellation checkpoint; preserved across bytecode frames.
     pub(crate) next_cancel_work: u64,
     /// The JSON trace, when enabled.
@@ -913,6 +915,7 @@ impl<'p> Runtime<'p> {
             step_work: 0,
             peak_step_work: 0,
             peak_inbox: 0,
+            executed: super::effort::Executed::default(),
             next_cancel_work: 4096,
             json: json_trace.then(JsonLog::new),
             xml: xml_trace.map(crate::checker::xmllog::XmlLog::new),
@@ -1599,6 +1602,11 @@ impl<'p> Runtime<'p> {
         Ok(value)
     }
 
+    /// What this schedule executed so far, without a restored prefix.
+    pub(crate) fn executed(&self) -> super::effort::Executed {
+        super::effort::Executed { instructions: self.executed.instructions + self.step_work, ..self.executed }
+    }
+
     pub(crate) fn check_cancelled(&mut self) -> Result<(), Stop> {
         if self.cancelled.is_some_and(|f| f()) {
             self.stopped = true;
@@ -1668,7 +1676,8 @@ impl<'p> Runtime<'p> {
             self.strategy.note_step(self.footprint, infos);
         }
         if self.strategy.wants_state_hash() {
-            let hash = crate::checker::statehash::program_state(self);
+            let (hash, words) = crate::checker::statehash::program_state(self);
+            self.executed.hashed += words;
             if let Some(from) = self.strategy.live_graph_step() {
                 let facts = self.live_facts(from, infos);
                 self.strategy.note_live_facts(facts);
@@ -1691,6 +1700,8 @@ impl<'p> Runtime<'p> {
         match self.strategy.next_operation(current, infos) {
             Some(next) => {
                 self.peak_step_work = self.peak_step_work.max(self.step_work);
+                self.executed.steps += 1;
+                self.executed.instructions += self.step_work;
                 self.step_work = 0;
                 self.next_cancel_work = 4096;
                 self.scheduled_steps = self.strategy.scheduled_steps();

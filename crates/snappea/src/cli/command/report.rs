@@ -5,9 +5,9 @@ use super::*;
 /// Mutants of the selected code that got no verdict (see [`crate::driver::mutation::Report`]).
 #[derive(Debug, Default, Clone, Copy)]
 pub(in crate::cli) struct Untested {
-    /// The time limit came before their first turn.
+    /// The effort or time limit came before their first turn.
     pub(in crate::cli) not_tested: usize,
-    /// The time limit stopped them before their budget, undetected so far.
+    /// That limit stopped them before their budget, undetected so far.
     pub(in crate::cli) under_searched: usize,
     /// The checker could not run them.
     pub(in crate::cli) failed: usize,
@@ -35,22 +35,14 @@ impl Untested {
         self.total() > 0
     }
 
-    /// E.g. `3 mutants not tested before the time limit, 1 in code no passing test case ran`.
+    /// E.g. `3 mutants not tested, 1 in code no passing test case ran`.
     pub(in crate::cli) fn describe(&self) -> String {
         let mut parts = Vec::new();
         if self.not_tested > 0 {
-            parts.push(format!(
-                "{} mutant{} not tested before the time limit",
-                self.not_tested,
-                plural(self.not_tested)
-            ));
+            parts.push(format!("{} mutant{} not tested", self.not_tested, plural(self.not_tested)));
         }
         if self.under_searched > 0 {
-            parts.push(format!(
-                "{} mutant{} not fully tested before the time limit",
-                self.under_searched,
-                plural(self.under_searched)
-            ));
+            parts.push(format!("{} mutant{} not fully tested", self.under_searched, plural(self.under_searched)));
         }
         if self.counted_unreached() > 0 {
             parts.push(format!("{} mutant{} in code no passing test case ran", self.unreached, plural(self.unreached)));
@@ -62,7 +54,15 @@ impl Untested {
     }
 }
 
-/// A concise top-level outcome. Mutation time limits change it only when `--deny mutation`
+/// What to say of a check that the time or memory limit stopped: neither a pass nor a bug.
+pub(in crate::cli) fn cut_short_message(stop: StoppedBy) -> &'static str {
+    match stop {
+        StoppedBy::MemoryLimit => "The check did not finish: memory use neared the limit",
+        _ => "The check did not finish: it reached --timeout",
+    }
+}
+
+/// A concise top-level outcome. An effort limit on mutation testing changes it only when `--deny mutation`
 /// (or `check mutation`, `--strict`) requires every mutant to be tested; they never change whether the
 /// test search or required-coverage gate passed.
 #[allow(clippy::too_many_arguments)]
@@ -70,10 +70,11 @@ pub(in crate::cli) fn check_summary(
     failed: usize,
     test_cases: usize,
     incomplete: usize,
+    cut_short: Option<StoppedBy>,
     coverage_failed: bool,
     coverage_gaps: usize,
     uncovered: &[crate::checker::code_coverage::Uncovered],
-    mutation_time_limit_reached: bool,
+    effort: Effort,
     (mutants_undetected, mutation_failed): (usize, bool),
     untested: Untested,
     skipped: &[&str],
@@ -86,8 +87,13 @@ pub(in crate::cli) fn check_summary(
             skipped.join(", ")
         ));
     }
-    let timed_out = untested.not_tested + untested.under_searched;
-    if failed == 0 && timed_out > 0 {
+    let limited = untested.not_tested + untested.under_searched;
+    if let Some(stop) = cut_short.filter(|_| failed == 0) {
+        notes.push(match stop {
+            StoppedBy::MemoryLimit => "The result is not a pass. Shrink the test case that stopped, or check on a machine with more memory.",
+            _ => "The result is not a pass. Raise or drop --timeout, or do less work with a lower --effort or fewer test cases.",
+        }.into());
+    } else if failed == 0 && limited > 0 {
         let mut what = Vec::new();
         if untested.not_tested > 0 {
             what.push(format!("{} mutant{} not tested", untested.not_tested, plural(untested.not_tested)));
@@ -100,9 +106,15 @@ pub(in crate::cli) fn check_summary(
             ));
         }
         notes.push(format!(
-            "Mutation testing reached its time limit with {}. Raise the limit before adding assertions \
-             for them, e.g. `snappea check mutation --mutation-timeout 5m`, or name fewer test cases.",
-            what.join(" and ")
+            "Mutation testing reached its effort limit with {}. {}.",
+            what.join(" and "),
+            match effort.next() {
+                Some(e) => format!(
+                    "Before adding assertions for them, try more effort, e.g. `snappea check mutation --effort {}`",
+                    e.name()
+                ),
+                None => "Split the model, or name fewer test cases with `snappea check mutation TEST`".into(),
+            }
         ));
     }
     if failed == 0 && untested.counted_unreached() > 0 {
@@ -123,14 +135,12 @@ pub(in crate::cli) fn check_summary(
     }
     let (status, message) = if failed > 0 {
         ("tests_failed", format!("{} of {} test case{} failed", failed, test_cases, plural(test_cases)))
+    } else if let Some(stop) = cut_short {
+        (stop.name(), cut_short_message(stop).to_string())
     } else if coverage_failed {
         (
             "coverage_failed",
-            format!(
-                "Required coverage was not reached within the run budget ({} point{})",
-                coverage_gaps,
-                plural(coverage_gaps)
-            ),
+            format!("Required coverage was not reached ({} point{})", coverage_gaps, plural(coverage_gaps)),
         )
     } else if mutation_failed && mutants_undetected > 0 {
         (
@@ -154,7 +164,7 @@ pub(in crate::cli) fn check_summary(
         "failed": failed,
         "incomplete": incomplete,
         "coverage_failed": coverage_failed,
-        "safety": {"status": if failed > 0 { "failed" } else if incomplete > 0 { "incomplete" } else { "passed" }},
+        "safety": {"status": if failed > 0 { "failed" } else if incomplete > 0 || cut_short.is_some() { "incomplete" } else { "passed" }},
         "coverage_gaps": coverage_gaps,
         "uncovered": uncovered.iter().take(5).map(|u| json!({
             "file": u.file,
@@ -163,7 +173,7 @@ pub(in crate::cli) fn check_summary(
             "what": u.what,
         })).collect::<Vec<_>>(),
         "uncovered_more": uncovered.len().saturating_sub(5),
-        "mutation_time_limit_reached": mutation_time_limit_reached,
+        "mutation_effort_limit_reached": cut_short.is_none() && limited > 0,
         "mutants_undetected": mutants_undetected,
         "mutants_not_tested": untested.not_tested,
         "mutants_under_searched": untested.under_searched,
@@ -213,41 +223,6 @@ pub(in crate::cli) fn little_to_explore(case: &check::CaseOutcome) -> bool {
         && case.exhaustive_states.is_some_and(|(states, depth)| states <= LITTLE_TO_EXPLORE * depth.max(1))
 }
 
-/// How far a passing test case's search got.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::cli) enum Verdict {
-    /// Every schedule was checked.
-    Proved,
-    /// Not every schedule, but the second half of the search reached no new coverage.
-    Settled,
-    /// New coverage was still turning up when the search stopped.
-    Finding,
-    /// Stopped with nothing to judge by: memory ran out, or coverage was not tracked.
-    Unjudged,
-}
-
-impl Verdict {
-    /// The name in JSON.
-    fn name(self) -> &'static str {
-        match self {
-            Verdict::Proved => "proved",
-            Verdict::Settled => "settled",
-            Verdict::Finding => "finding_new_behavior",
-            Verdict::Unjudged => "unjudged",
-        }
-    }
-}
-
-pub(in crate::cli) fn verdict(case: &check::CaseOutcome) -> Verdict {
-    match case.settled {
-        _ if case.exhaustive_finished == Some(true) => Verdict::Proved,
-        _ if case.memory_stop.is_some() => Verdict::Unjudged,
-        Some(true) => Verdict::Settled,
-        Some(false) => Verdict::Finding,
-        None => Verdict::Unjudged,
-    }
-}
-
 /// `3 test cases not proved: 2 settled, 1 not settled`, for `incomplete`
 /// searches of which `unsettled` did not settle.
 pub(in crate::cli) fn unproved(incomplete: usize, unsettled: usize) -> String {
@@ -266,38 +241,12 @@ pub(in crate::cli) fn capitalized(s: &str) -> String {
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
-/// Why a passing test case's search did not cover every schedule, for the JSON report:
-/// `memory_limit` (memory use neared the limit, so the search stopped),
-/// `exhaustive_search_unfinished` (the search ran out of time or states), `timed_model_sampled` (time
-/// tracking keeps clocks growing, so a model that loops cannot be exhausted) or `sampled`
-/// (too many schedules: the search sampled them).
-pub(in crate::cli) fn incomplete_reason(case: &check::CaseOutcome) -> Option<&'static str> {
-    if case.bugs > 0 || case.exhaustive_finished == Some(true) {
-        None
-    } else if case.memory_stop.is_some() {
-        Some("memory_limit")
-    } else if case.exhaustive_unfinished.is_some() {
-        Some("exhaustive_search_unfinished")
-    } else if case.time_tracked {
-        Some("timed_model_sampled")
-    } else {
-        Some("sampled")
-    }
-}
-
 /// The next step for a search that memory use stopped.
 pub(in crate::cli) fn memory_hint(m: check::MemoryStop) -> String {
     format!(
         "search stopped at {} MB of {} MB memory; shrink bounds (fewer machines, retries or faults per test case) or split the model into smaller test cases",
         m.used_mb, m.limit_mb
     )
-}
-
-/// A `--timeout` worth trying for a search still finding new behavior after `elapsed`
-/// seconds: five times as long, up to a minute. A search that has not settled in longer
-/// than that is too large to: suggesting ever more time only costs it.
-pub(in crate::cli) fn longer_timeout(elapsed: f64) -> Option<&'static str> {
-    [(30.0, "30s"), (60.0, "1m")].iter().find(|(secs, _)| *secs >= 5.0 * elapsed).map(|(_, s)| *s)
 }
 
 /// Whether a search's schedules mostly reach states it already explored: at least
@@ -401,21 +350,14 @@ pub(in crate::cli) fn failure_message(report: &str, sources: &crate::syntax::Sou
 pub(in crate::cli) fn case_json(case: &check::CaseOutcome, cfg: &CheckConfig, boundary: bool) -> Value {
     let mut v = json!({
         "name": case.test_case,
-        "result": if case.bugs > 0 { "bug" } else { "ok" },
+        "result": if case.bugs > 0 { "bug" } else if case.stopped_by.cut_short() { "not_finished" } else { "ok" },
         "schedules": case.schedules,
-        "workers": case.workers,
+        "stopped_by": case.stopped_by.name(),
+        "time_tracked": case.time_tracked,
         "seconds": round_ms(case.elapsed),
-        "time_limit_reached": case.timed_out,
-        "coverage_stopped_growing": case.plateaued,
     });
-    if case.bugs == 0 {
-        v["verdict"] = json!(verdict(case).name());
-    }
     if let Some(finished) = case.exhaustive_finished {
         v["search_complete"] = json!(finished);
-    }
-    if let Some(reason) = incomplete_reason(case) {
-        v["incomplete_reason"] = json!(reason);
     }
     if let Some(m) = case.memory_stop {
         v["memory_limit_reached"] = json!({"used_mb": m.used_mb, "limit_mb": m.limit_mb});
@@ -426,7 +368,7 @@ pub(in crate::cli) fn case_json(case: &check::CaseOutcome, cfg: &CheckConfig, bo
             .auto_handoffs
             .iter()
             .map(|h| json!({
-                "worker": h.worker,
+                "part": h.part,
                 "after_schedules": h.after_schedules,
                 "choices": h.choices,
                 "reason": h.reason,
@@ -529,11 +471,17 @@ pub(in crate::cli) fn hot_spec_lines(
 }
 
 /// One test case's result line, and for a bug its report and how to replay it.
-pub(in crate::cli) fn print_case(host: &mut dyn Host, case: &check::CaseOutcome, cfg: &CheckConfig, boundary: bool) {
+pub(in crate::cli) fn print_case(
+    host: &mut dyn Host,
+    case: &check::CaseOutcome,
+    cfg: &CheckConfig,
+    effort: Effort,
+    boundary: bool,
+) {
     for handoff in case.auto_handoffs.iter().filter(|_| cfg.verbose) {
         host.out_line(&format!(
-            "      auto {}: worker {} switched from exhaustive search to sampling after {} schedules ({} exhaustive choices): {}",
-            case.test_case, handoff.worker, handoff.after_schedules, handoff.choices, handoff.reason
+            "      auto {}: part {} switched from exhaustive search to sampling after {} schedules ({} exhaustive choices): {}",
+            case.test_case, handoff.part, handoff.after_schedules, handoff.choices, handoff.reason
         ));
     }
     let s = case.schedules;
@@ -543,39 +491,20 @@ pub(in crate::cli) fn print_case(host: &mut dyn Host, case: &check::CaseOutcome,
         Some(false) => format!("{} schedule{}, search incomplete", s, plural(s)),
         None => format!("{} schedule{}", s, plural(s)),
     };
-    let workers = if case.workers > 1 { format!(", {} workers", case.workers) } else { String::new() };
-    let limit = format!(
-        "{}{}",
-        workers,
-        if incomplete_reason(case) == Some("timed_model_sampled") {
-            if case.timed_out {
-                ", timed model: sampled, time limit reached"
-            } else {
-                ", timed model: sampled"
-            }
-        } else if case.memory_stop.is_some() {
-            ", memory limit reached"
-        } else if case.timed_out {
-            ", time limit reached"
-        } else if case.plateaued {
-            ", stopped: coverage stopped growing"
-        } else {
-            ""
-        }
-    );
     let time = duration(case.elapsed);
     if case.bugs == 0 {
-        let verdict = verdict(case);
-        let what = match verdict {
-            Verdict::Proved => "proved",
-            Verdict::Settled => "no bug found, search settled",
-            Verdict::Finding => "no bug found, still finding new behavior",
-            Verdict::Unjudged if case.memory_stop.is_some() => "no bug found, memory limit reached",
-            Verdict::Unjudged => "no bug found",
+        let what = match case.stopped_by {
+            StoppedBy::Proved => "proved".to_string(),
+            StoppedBy::Settled => "no bug found, search settled".into(),
+            StoppedBy::EffortLimit => format!("no bug found, not settled at {} effort", effort.name()),
+            StoppedBy::Timeout => "not finished: time limit reached".into(),
+            StoppedBy::MemoryLimit => "not finished: memory limit reached".into(),
+            StoppedBy::ScheduleLimit | StoppedBy::Bug => "no bug found".into(),
         };
-        // how much was searched is detail: the verdict says what it amounts to
-        let detail = if cfg.verbose { format!(", {} schedule{}{}", s, plural(s), workers) } else { String::new() };
-        host.out_line(&format!("ok    {} ({}{}, {})", case.test_case, what, detail, time));
+        // how much was searched is detail: the rest says what it amounts to
+        let detail = if cfg.verbose { format!(", {} schedule{}", s, plural(s)) } else { String::new() };
+        let status = if case.stopped_by.cut_short() { "STOP " } else { "ok   " };
+        host.out_line(&format!("{} {} ({}{}, {})", status, case.test_case, what, detail, time));
         if let Some(m) = case.memory_stop {
             host.out_line(&format!("      hint: {}", memory_hint(m)));
         }
@@ -598,35 +527,42 @@ pub(in crate::cli) fn print_case(host: &mut dyn Host, case: &check::CaseOutcome,
             host.out_line(&format!("      Sampled collection sizes (elements): {fields}"));
             host.out_line("      note: ranges combine sampled states and instances; they do not prove growth or identify the cause of search size (--json lists fields and locations)");
         }
-        if verdict != Verdict::Proved && incomplete_reason(case) == Some("timed_model_sampled") {
+        if case.stopped_by != StoppedBy::Proved && case.time_tracked {
             host.out_line("      note: timed model: clocks only grow, so a loop never returns to an explored state; the search sampled schedules");
         }
-        match verdict {
-            Verdict::Settled => {
-                let busiest = case.branching.as_ref().map(|(_, machines)| busiest_machines(machines)).unwrap_or_default();
+        const SHRINK: &str = "fewer machines, messages, faults or choices (see `snappea guide modeling`)";
+        match case.stopped_by {
+            StoppedBy::Settled => {
+                let busiest =
+                    case.branching.as_ref().map(|(_, machines)| busiest_machines(machines)).unwrap_or_default();
                 host.out_line(&format!(
-                    "      note: not proved: too many schedules to check them all in this time{}",
+                    "      note: not proved: too many schedules to check them all{}",
                     if busiest.is_empty() { String::new() } else { format!("; most choices come from {}", busiest) }
                 ));
-                host.out_line("      hint: for a proof, shrink the test: fewer machines, messages, faults or choices (see `snappea guide modeling`)");
+                host.out_line(&format!("      hint: for a proof, shrink the test: {SHRINK}"));
             }
-            Verdict::Finding => match longer_timeout(case.elapsed) {
-                Some(timeout) => host.out_line(&format!(
-                    "      hint: new behavior was still turning up when the search stopped; run longer, e.g. --timeout {}",
-                    timeout
-                )),
-                None => {
-                    host.out_line(&format!(
-                        "      note: new behavior was still turning up after {}: the test is too large to settle",
-                        time
-                    ));
-                    host.out_line("      hint: shrink or split the test so each part settles: fewer machines, messages, faults or choices (see `snappea guide modeling`)");
+            StoppedBy::EffortLimit => {
+                let why = match case.exhaustive_unfinished {
+                    Some(_) => "the search of every schedule was not finished",
+                    None => "new behavior was still turning up",
+                };
+                match effort.next() {
+                    Some(e) => host.out_line(&format!(
+                        "      hint: {why} when the search stopped; search more with --effort {}",
+                        e.name()
+                    )),
+                    None => {
+                        host.out_line(&format!(
+                            "      note: {why} at the highest effort: the test is too large to settle"
+                        ));
+                        host.out_line(&format!("      hint: shrink or split the test so each part settles: {SHRINK}"));
+                    }
                 }
-            },
-            Verdict::Proved | Verdict::Unjudged => {}
+            }
+            _ => {}
         }
         if cfg.verbose {
-            if let Some(states) = mostly_revisits(case).filter(|_| verdict != Verdict::Proved) {
+            if let Some(states) = mostly_revisits(case).filter(|_| case.stopped_by != StoppedBy::Proved) {
                 host.out_line(&format!(
                     "      note: {} schedules reached only {} distinct states: most run independent steps in other orders to the same states",
                     case.schedules, states
@@ -642,8 +578,8 @@ pub(in crate::cli) fn print_case(host: &mut dyn Host, case: &check::CaseOutcome,
     host.write(Stream::Out, "FAIL", Some(Color::Red));
     // the search went on after the first bug: say when that bug was found
     let found = match case.first_bug_schedule.filter(|&n| case.collected_bugs && n > 0) {
-        Some(n) => format!("{} schedule{}; {} searched{}", n, plural(n), s, workers),
-        None => format!("{}{}", schedules, limit),
+        Some(n) => format!("{} schedule{}; {} searched", n, plural(n), s),
+        None => schedules,
     };
     host.out_line(&format!("  {} (bug found after {}, {})", case.test_case, found, time));
     if let Some(report) = &case.bug_report {
@@ -770,10 +706,16 @@ pub(in crate::cli) fn failure_recap(code: i32, result: &Value, mutation_failed: 
             .map(at)
             .collect();
         parts.push(if sites.is_empty() {
-            "mutants not tested in time".to_string()
+            "mutants not tested".to_string()
         } else {
             part("undetected mutants", sites, 0)
         });
+    }
+    if let Some(stop @ ("timeout" | "memory_limit")) = summary["status"].as_str() {
+        let limit = if stop == "timeout" { "--timeout" } else { "the memory limit" };
+        return Some(format!(
+            "error: check did not finish (exit {code}): it reached {limit}. This is not a bug in the model, and not a pass."
+        ));
     }
     if parts.is_empty() {
         return None;

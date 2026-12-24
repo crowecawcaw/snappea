@@ -1,9 +1,9 @@
-//! Workers (`WorkerPool`): their merged statistics are those of the schedules each explored.
+//! A search split into parts (`Checker::search`): its result does not depend on the threads.
 
-use std::collections::BTreeSet;
-
-use snappea::checker::engine::{CheckResult, Checker, CheckerOptions, WorkerPool};
+use snappea::checker::effort::{Effort, SearchLimits, SECOND};
+use snappea::checker::engine::{CheckResult, Checker, CheckerOptions, Ended};
 use snappea::checker::strategy::StrategyKind;
+use snappea::host::{Host, NativeHost};
 
 const MODEL: &str = "
     event eA; event eB; event eNever;
@@ -41,110 +41,100 @@ const MODEL: &str = "
     test tcRace [main = Main]: { Main, Sender, Server };
 ";
 
-fn run(strategy: StrategyKind, schedules: usize, workers: usize) -> (CheckResult, Vec<CheckResult>) {
+/// Runs the first test case of `src` on `threads` threads.
+fn search(src: &str, opts: &CheckerOptions, threads: usize) -> CheckResult {
     let mut sm = snappea::syntax::SourceMap::new();
-    sm.add("model.p", MODEL);
+    sm.add("model.p", src);
     let analysis = snappea::sema::compile(&sm, &snappea::sema::Options::default()).expect("compiles");
-    let tc = analysis.program.test_cases().into_iter().find(|t| t.name == "tcRace").unwrap();
-    let checker = Checker::new(&analysis.program);
-    let opts = CheckerOptions {
-        strategy,
-        strategy_bound: 2,
-        iterations: schedules,
-        seed: 11,
-        activity_coverage: true,
-        ..Default::default()
-    };
-    // the workers, one after the other on this thread
-    let pool = WorkerPool::new(workers);
-    let parts = (0..workers).map(|w| checker.explore(&tc, &opts, &pool, w, &mut Vec::new()).unwrap()).collect();
-    let merged = checker.finish(&tc, &opts, parts);
-    // the schedules of each worker that has some, on their own
-    let alone = (0..workers.min(schedules))
-        .map(|w| checker.check(&tc, &pool.worker_options(w, &opts), &mut Vec::new()).unwrap())
-        .collect();
-    (merged, alone)
+    let tc = analysis.program.test_cases().remove(0);
+    let native = NativeHost::new().threads();
+    Checker::new(&analysis.program).search(&tc, opts, native, threads, &mut Vec::new()).unwrap()
+}
+
+/// All of a result but the time it took.
+fn told(r: &CheckResult) -> String {
+    format!(
+        "{:?}",
+        (&r.report, &r.coverage, &r.exhaustive, &r.schedule_trace, &r.readable_trace, r.ended, r.last_novel, r.cost)
+    )
 }
 
 #[test]
-fn merged_statistics_are_those_of_all_workers() {
-    for strategy in [StrategyKind::Random, StrategyKind::Pct, StrategyKind::Pos] {
-        let (merged, alone) = run(strategy, 203, 4);
-        let m = &merged.report;
-        let sum = |f: fn(&CheckResult) -> usize| alone.iter().map(f).sum::<usize>();
-        assert_eq!(m.explored_fair_schedules + m.explored_unfair_schedules, 203);
-        assert_eq!(
-            alone
-                .iter()
-                .map(|r| r.report.explored_fair_schedules + r.report.explored_unfair_schedules)
-                .collect::<Vec<_>>(),
-            [51, 51, 51, 50]
-        );
-        assert_eq!(m.explored_fair_schedules, sum(|r| r.report.explored_fair_schedules));
-        assert_eq!(m.total_fair_steps, sum(|r| r.report.total_fair_steps));
-        assert_eq!(m.min_fair_steps, alone.iter().filter_map(|r| r.report.min_fair_steps).min());
-        assert_eq!(m.max_fair_steps, alone.iter().filter_map(|r| r.report.max_fair_steps).max());
-        let timelines: BTreeSet<u128> = alone.iter().flat_map(|r| r.report.timelines.clone()).collect();
-        assert_eq!(m.timelines, timelines);
-        // scenario coverage, in attachment order
-        let names: Vec<&str> = m.scenarios.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["BBeforeA", "Never"]);
-        let triggered = sum(|r| r.report.scenarios[0].trigger_count);
-        assert!(triggered > 0 && triggered < 203, "{}", triggered);
-        assert_eq!(m.scenarios[0].trigger_count, triggered);
-        let satisfying: BTreeSet<u128> =
-            alone.iter().flat_map(|r| r.report.scenarios[0].satisfying_timelines.clone()).collect();
-        assert_eq!(m.scenarios[0].satisfying_timelines, satisfying);
-        assert_eq!(m.scenarios[1].trigger_count, 0);
-        assert_eq!(m.scenarios[1].total_states, alone[0].report.scenarios[1].total_states);
-        // activity coverage
-        let cov = merged.coverage.as_ref().unwrap();
-        for r in &alone {
-            let c = r.coverage.as_ref().unwrap();
-            assert!(
-                c.received.is_subset(&cov.received) && c.sent.is_subset(&cov.sent) && c.links.is_subset(&cov.links)
-            );
+fn a_result_does_not_depend_on_the_number_of_threads() {
+    let limited = |max_cost| SearchLimits { max_cost, ..Effort::Low.limits().test };
+    let bug = split_model(Some((14, 23)));
+    // each long enough to split
+    let runs = [
+        ("effort limit", big_model(0), StrategyKind::Auto, limited(SECOND / 16), Some(Ended::CostLimit)),
+        ("late bug", big_model(13), StrategyKind::Auto, limited(SECOND / 4), None),
+        ("every order", split_model(None), StrategyKind::Auto, limited(SECOND / 4), Some(Ended::Finished)),
+        ("planted bug", bug, StrategyKind::Auto, limited(SECOND / 4), None),
+        ("random", big_model(0), StrategyKind::Random, limited(SECOND / 16), None),
+        ("pct", MODEL.to_string(), StrategyKind::Pct, limited(SECOND / 16), None),
+    ];
+    for (name, src, strategy, search_limits, ended) in runs {
+        let opts = CheckerOptions {
+            strategy,
+            strategy_bound: 2,
+            iterations: 0,
+            seed: 11,
+            max_bugs: 3,
+            activity_coverage: true,
+            search: search_limits,
+            ..Default::default()
+        };
+        let one = search(&src, &opts, 1);
+        if let Some(ended) = ended {
+            assert_eq!(one.ended, ended, "{name}");
         }
-        let received: usize =
-            alone.iter().flat_map(|r| r.coverage.as_ref().unwrap().received.iter()).collect::<BTreeSet<_>>().len();
-        assert_eq!(cov.received.len(), received);
+        for threads in [2, 3, 11] {
+            assert_eq!(told(&search(&src, &opts, threads)), told(&one), "{name} on {threads} threads");
+        }
     }
 }
 
 #[test]
-fn one_worker_is_check() {
-    let (merged, alone) = run(StrategyKind::Random, 50, 1);
-    assert_eq!(format!("{:?}", merged.report), format!("{:?}", alone[0].report));
-    assert_eq!(merged.coverage.as_ref().unwrap().received, alone[0].coverage.as_ref().unwrap().received);
+fn a_split_search_runs_the_schedules_it_was_given() {
+    for schedules in [1, 5, 2_001] {
+        let opts = CheckerOptions { strategy: StrategyKind::Random, iterations: schedules, ..Default::default() };
+        let r = search(MODEL, &opts, 4);
+        assert_eq!(r.report.explored_fair_schedules + r.report.explored_unfair_schedules, schedules);
+        assert_eq!(r.ended, Ended::Finished);
+    }
 }
 
-#[test]
-fn workers_without_a_schedule_explore_none() {
-    // (a share of 0 schedules would mean no bound if run alone)
-    let (merged, alone) = run(StrategyKind::Random, 2, 4);
-    assert_eq!(merged.report.explored_fair_schedules + merged.report.explored_unfair_schedules, 2);
-    assert_eq!(alone.len(), 2);
+/// Clients that each pick values for a server; it fails when they add up to `bug`. Too
+/// many schedules to run them all.
+fn big_model(bug: i32) -> String {
+    format!(
+        "event eV: int;
+        machine Main {{ start state Init {{ entry {{
+            var s: Server; var i: int;
+            s = new Server();
+            while (i < 4) {{ new Client(s); i = i + 1; }}
+        }} }} }}
+        machine Client {{ start state S {{ entry (s: Server) {{
+            send s, eV, choose(5); send s, eV, choose(5);
+        }} }} }}
+        machine Server {{
+            var log: seq[int]; var sum: int;
+            start state R {{ on eV do (v: int) {{
+                log += (sizeof(log), v);
+                sum = sum + v;
+                assert sizeof(log) < 8 || {bug} == 0 || sum != {bug} * 2, \"the sum\";
+            }} }}
+        }}
+        test tc [main = Main]: {{ Main, Client, Server }};"
+    )
 }
 
-/// Two workers that hit a bug at the same moment, before either sees the other stop: the run
-/// still reports the one bug it ends at.
+/// Every part hits the bug in its first round: the run still reports the one it ends at.
 #[test]
 fn simultaneous_bugs_report_one() {
-    let mut sm = snappea::syntax::SourceMap::new();
-    sm.add(
-        "model.p",
-        "machine Main { start state S { entry { assert false, \"always\"; } } } test tc [main = Main]: { Main };",
-    );
-    let analysis = snappea::sema::compile(&sm, &snappea::sema::Options::default()).expect("compiles");
-    let tc = analysis.program.test_cases().into_iter().find(|t| t.name == "tc").unwrap();
-    let checker = Checker::new(&analysis.program);
-    let opts = CheckerOptions { iterations: 10, ..Default::default() };
-    // a pool per worker, so that neither is stopped by the other's bug
-    let parts = (0..2).map(|w| checker.explore(&tc, &opts, &WorkerPool::new(2), w, &mut Vec::new()).unwrap()).collect();
-    let result = checker.finish(&tc, &opts, parts);
-    assert_eq!(result.report.num_bugs, 1);
-    assert_eq!(result.report.bug_reports.len(), 1);
-    assert!(result.readable_trace.is_some());
+    let src = "machine Main { start state S { entry { assert false, \"always\"; } } } test tc [main = Main]: { Main };";
+    let r = search(src, &CheckerOptions { iterations: 10, ..Default::default() }, 2);
+    assert_eq!((r.report.num_bugs, r.report.bug_reports.len()), (1, 1));
+    assert!(r.readable_trace.is_some());
 }
 
 /// Two clients each pick one of five values and send it; the server fails on one
@@ -183,75 +173,38 @@ fn split_model(bug: Option<(i32, i32)>) -> String {
     )
 }
 
-fn split_checker_run(
-    bug: Option<(i32, i32)>,
-    f: impl FnOnce(&Checker, &snappea::sema::TestCase) -> CheckResult,
-) -> CheckResult {
-    let mut sm = snappea::syntax::SourceMap::new();
-    sm.add("model.p", split_model(bug));
-    let analysis = snappea::sema::compile(&sm, &snappea::sema::Options::default()).expect("compiles");
-    let tc = analysis.program.test_cases().remove(0);
-    f(&Checker::new(&analysis.program), &tc)
-}
-
-/// Auto mode on `workers` workers, one after the other.
-fn split_run(bug: Option<(i32, i32)>, workers: usize) -> CheckResult {
-    split_checker_run(bug, |checker, tc| {
-        // enough schedules for each worker to finish its part
-        let opts =
-            CheckerOptions { strategy: StrategyKind::Auto, iterations: 4_000 * workers, seed: 3, ..Default::default() };
-        let pool = WorkerPool::new(workers);
-        let parts = (0..workers).map(|w| checker.explore(tc, &opts, &pool, w, &mut Vec::new()).unwrap()).collect();
-        checker.finish(tc, &opts, parts)
-    })
+/// Auto mode on `threads` threads, with enough schedules to finish.
+fn split_run(bug: Option<(i32, i32)>, threads: usize) -> CheckResult {
+    let opts = CheckerOptions { strategy: StrategyKind::Auto, iterations: 32_000, seed: 3, ..Default::default() };
+    search(&split_model(bug), &opts, threads)
 }
 
 #[test]
 fn split_exhaustive_search_completes_only_when_every_part_does() {
-    for workers in [1, 2, 3, 4, 7] {
-        let r = split_run(None, workers);
+    for threads in [1, 4] {
+        let r = split_run(None, threads);
         assert_eq!(r.report.num_bugs, 0);
         let stats = r.exhaustive.unwrap();
-        assert!(stats.complete(), "{workers} workers: {stats:?}");
+        assert!(stats.complete(), "{threads} threads: {stats:?}");
     }
 }
 
 #[test]
 fn split_exhaustive_search_finds_a_bug_in_any_part() {
-    for workers in [1, 4] {
+    for threads in [1, 4] {
         for (p, q) in [(1, 2), (2, 1)] {
             for x in 0..5 {
                 for y in 0..5 {
                     let bug = (p * 10 + x, q * 10 + y);
-                    let r = split_run(Some(bug), workers);
-                    assert_eq!(r.report.num_bugs, 1, "{workers} workers missed {bug:?}");
+                    let r = split_run(Some(bug), threads);
+                    assert_eq!(r.report.num_bugs, 1, "{threads} threads missed {bug:?}");
                 }
             }
         }
     }
 }
 
-#[test]
-fn split_exhaustive_search_explores_each_state_once() {
-    let one = split_run(None, 1).exhaustive.unwrap().distinct_states;
-    split_checker_run(None, |checker, tc| {
-        let opts = CheckerOptions { strategy: StrategyKind::Auto, iterations: 16_000, seed: 3, ..Default::default() };
-        let pool = WorkerPool::new(4);
-        let mut total = 0;
-        for w in 0..4 {
-            let part = checker.explore(tc, &opts, &pool, w, &mut Vec::new()).unwrap();
-            total += checker.finish(tc, &opts, vec![part]).exhaustive.unwrap().distinct_states;
-        }
-        // The workers share explored states, and the split walk records none. Which
-        // states the local-step reduction skips depends on the order of the search, and
-        // the split walk is not reduced, so the counts differ a little either way.
-        assert!(total * 10 <= one * 11, "4 workers explored {total} states, one worker {one}");
-        assert!(total * 10 >= one * 9, "4 workers explored {total} states, one worker {one}");
-        CheckResult::default()
-    });
-}
-
-/// Auto mode on 4 workers, for two peers that ping-pong forever; with `announce`, the
+/// Auto mode on 4 threads, for two peers that ping-pong forever; with `announce`, the
 /// liveness spec is cold before they start.
 fn ping_pong(announce: &str) -> CheckResult {
     let src = format!(
@@ -269,15 +222,7 @@ fn ping_pong(announce: &str) -> CheckResult {
          }}
          test tc [main = Main]: assert Progress in {{ Main, Peer }};"
     );
-    let mut sm = snappea::syntax::SourceMap::new();
-    sm.add("model.p", src);
-    let analysis = snappea::sema::compile(&sm, &snappea::sema::Options::default()).expect("compiles");
-    let tc = analysis.program.test_cases().remove(0);
-    let checker = Checker::new(&analysis.program);
-    let opts = CheckerOptions { strategy: StrategyKind::Auto, iterations: 400, seed: 3, ..Default::default() };
-    let pool = WorkerPool::new(4);
-    let parts = (0..4).map(|w| checker.explore(&tc, &opts, &pool, w, &mut Vec::new()).unwrap()).collect();
-    checker.finish(&tc, &opts, parts)
+    search(&src, &CheckerOptions { strategy: StrategyKind::Auto, iterations: 400, seed: 3, ..Default::default() }, 4)
 }
 
 #[test]
@@ -296,31 +241,14 @@ fn split_search_reports_a_fair_hot_cycle() {
     assert!(r.report.bug_reports[0].contains("repeat them forever"), "{:?}", r.report.bug_reports);
 }
 
-/// Auto mode on `workers` threads, as `snappea check -j` runs it: its result and the
-/// result of replaying the bug it reports, if any.
-fn threaded(src: &str, workers: usize) -> (CheckResult, Option<CheckResult>) {
-    let mut sm = snappea::syntax::SourceMap::new();
-    sm.add("model.p", src.to_string());
-    let analysis = snappea::sema::compile(&sm, &snappea::sema::Options::default()).expect("compiles");
-    let program = &analysis.program;
-    let tc = program.test_cases().remove(0);
+/// Auto mode on `threads` threads: its result and the result of replaying the bug it
+/// reports, if any.
+fn threaded(src: &str, threads: usize) -> (CheckResult, Option<CheckResult>) {
     let opts = CheckerOptions { strategy: StrategyKind::Auto, iterations: 20_000, seed: 3, ..Default::default() };
-    let pool = WorkerPool::new(workers);
-    let parts = std::thread::scope(|s| {
-        let jobs: Vec<_> = (0..workers)
-            .map(|w| {
-                let (tc, opts, pool) = (&tc, &opts, &pool);
-                s.spawn(move || Checker::new(program).explore(tc, opts, pool, w, &mut Vec::new()).unwrap())
-            })
-            .collect();
-        jobs.into_iter().map(|j| j.join().unwrap()).collect::<Vec<_>>()
-    });
-    let checker = Checker::new(program);
-    let result = checker.finish(&tc, &opts, parts);
+    let result = search(src, &opts, threads);
     let replay = result.schedule_trace.as_ref().map(|t| {
         let trace = snappea::checker::strategy::ScheduleTrace::parse(t).unwrap();
-        let opts = CheckerOptions { strategy: StrategyKind::Replay, replay: Some(trace), ..Default::default() };
-        checker.check(&tc, &opts, &mut Vec::new()).unwrap()
+        search(src, &CheckerOptions { strategy: StrategyKind::Replay, replay: Some(trace), ..Default::default() }, 1)
     });
     (result, replay)
 }
@@ -428,48 +356,20 @@ fn same_behavior() -> String {
     )
 }
 
-/// The schedules reported as reaching new behavior.
-#[derive(Default)]
-struct Novel(Vec<usize>);
-
-impl snappea::checker::engine::Output for Novel {
-    fn line(&mut self, _: &str) {}
-    fn error(&mut self, _: &str) {}
-    fn schedule_novel(&mut self, schedule: usize) {
-        self.0.push(schedule);
-    }
-}
-
-/// Auto mode's exhaustive search and its samples keep separate coverage, as do workers:
-/// a schedule that repeats what another search or worker reached is not new behavior.
+/// Auto mode's exhaustive search and its samples keep separate coverage, as do the parts of
+/// a split search: a schedule that repeats what another reached is not new behavior.
 #[test]
 fn a_schedule_is_novel_only_when_no_earlier_one_reached_its_behavior() {
-    let mut sm = snappea::syntax::SourceMap::new();
-    sm.add("model.p", same_behavior());
-    let analysis = snappea::sema::compile(&sm, &snappea::sema::Options::default()).expect("compiles");
-    let tc = analysis.program.test_cases().remove(0);
-    let checker = Checker::new(&analysis.program);
-
-    let opts = CheckerOptions { strategy: StrategyKind::Auto, iterations: 60, seed: 1, ..Default::default() };
-    let mut out = Novel::default();
-    let result = checker.check(&tc, &opts, &mut out).unwrap();
-    assert_eq!(result.report.explored_fair_schedules + result.report.explored_unfair_schedules, 60);
-    assert!(result.report.explored_fair_schedules > 0, "the run sampled as well as searched");
-    assert!(result.report.explored_unfair_schedules > 0, "the run searched as well as sampled");
-    assert_eq!(out.0, [1], "only the first schedule reaches new behavior");
-
-    // two workers, one after the other on this thread
-    let opts = CheckerOptions {
-        strategy: StrategyKind::Random,
-        iterations: 20,
-        seed: 1,
-        activity_coverage: true,
-        ..Default::default()
-    };
-    let pool = WorkerPool::new(2);
-    let mut out = Novel::default();
-    for w in 0..2 {
-        checker.explore(&tc, &opts, &pool, w, &mut out).unwrap();
+    for strategy in [StrategyKind::Auto, StrategyKind::Random] {
+        let opts = CheckerOptions {
+            strategy,
+            iterations: 4_000,
+            seed: 1,
+            activity_coverage: true,
+            search: SearchLimits { settle_floor: usize::MAX, settle_factor: 1, ..Default::default() },
+            ..Default::default()
+        };
+        let r = search(&same_behavior(), &opts, 2);
+        assert_eq!(r.last_novel, 1, "only the first schedule reaches new behavior");
     }
-    assert_eq!(out.0.len(), 1, "the second worker repeats the first: {:?}", out.0);
 }

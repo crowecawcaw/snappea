@@ -110,6 +110,13 @@ pub struct ProbeSet {
 }
 
 impl ProbeSet {
+    fn intersect(&mut self, other: &ProbeSet) {
+        self.bits.truncate(other.bits.len());
+        for (word, mask) in self.bits.iter_mut().zip(&other.bits) {
+            *word &= mask;
+        }
+    }
+
     pub fn insert(&mut self, id: u32) {
         let (word, bit) = (id as usize / 64, id % 64);
         if word >= self.bits.len() {
@@ -164,6 +171,13 @@ impl CoverageInfo {
             + self.links.len()
             + self.monitor_states.len()
             + self.monitor_transitions.len()
+    }
+
+    /// [`CoverageInfo::add_features`]; whether any of them was new.
+    pub(crate) fn add_new(&mut self, other: &CoverageInfo) -> bool {
+        let before = self.feature_count(None);
+        self.add_features(other);
+        self.feature_count(None) > before
     }
 
     /// Adds the features of `other` (those of [`CoverageInfo::feature_count`]), leaving
@@ -249,14 +263,14 @@ impl Coverage {
         self.info.feature_count(self.guidance_probes.as_deref())
     }
 
-    /// Adds this accumulator's features to `seen`; whether any of them was not there.
-    /// The engine calls it for a schedule that was new to its own accumulator, to learn
-    /// whether it is new to the whole run (see [`CoverageInfo::add_features`]).
-    pub(crate) fn add_features_to(&self, seen: &mut CoverageInfo) -> bool {
-        let mask = self.guidance_probes.as_deref();
-        let before = seen.feature_count(mask);
-        seen.add_features(&self.info);
-        seen.feature_count(mask) > before
+    /// The features that guide the search (see [`Coverage::feature_count`]).
+    pub(crate) fn guiding_features(&self) -> CoverageInfo {
+        let mut out = CoverageInfo::default();
+        out.add_features(&self.info);
+        if let Some(mask) = self.guidance_probes.as_deref() {
+            out.probes.intersect(mask);
+        }
+        out
     }
 
     /// Continues accumulating `info` (named by `tables`) in a new schedule.

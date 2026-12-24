@@ -178,7 +178,12 @@ impl Portfolio {
     fn rarity(&mut self) -> usize {
         let total = self.iterations as u64 + 1;
         let mut rare = 0;
-        for (&(m, s, e), &count) in &self.counts {
+        let mut counts: Vec<_> = self.counts.drain().collect();
+        if self.reached.len() + counts.len() > MAX_POINTS {
+            // which points still fit must not depend on the map's order
+            counts.sort_unstable();
+        }
+        for ((m, s, e), count) in counts {
             let bucket = if count <= 8 { count } else { 8 + count.ilog2() as usize };
             if self.reached.len() >= MAX_POINTS && !self.reached.contains_key(&(m, s, e, bucket)) {
                 continue;
@@ -207,6 +212,13 @@ impl Portfolio {
         &mut *self.arms[self.active].strategy
     }
 }
+
+/// By multiplication, which every platform rounds alike; `powi` need not.
+fn fourth_power(x: f64) -> f64 {
+    let square = x * x;
+    square * square
+}
+
 impl Strategy for Portfolio {
     fn scheduler_stats(&self) -> Vec<SchedulerStats> {
         self.arms
@@ -243,7 +255,7 @@ impl Strategy for Portfolio {
         let Some(skew) = skew.filter(|_| max >= 2) else { return even };
         // the fourth power of a uniform draw: half of the draws land in the lowest 6%
         let u = (f64::from(even) + 0.5) / f64::from(max);
-        let v = if skew == Skew::Low { u.powi(4) } else { 1.0 - (1.0 - u).powi(4) };
+        let v = if skew == Skew::Low { fourth_power(u) } else { 1.0 - fourth_power(1.0 - u) };
         ((v * f64::from(max)) as i32).clamp(0, max - 1)
     }
     fn prepare_next_iteration(&mut self) -> bool {
@@ -257,7 +269,6 @@ impl Strategy for Portfolio {
         arm.reward = arm.reward * 0.98 + score as f64;
         self.current_mut().prepare_next_iteration();
         self.iterations += 1;
-        self.counts.clear();
         self.skew = None;
         self.model_choice = false;
         self.active = if !self.contention {

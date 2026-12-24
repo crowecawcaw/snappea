@@ -31,7 +31,11 @@ use crate::checker::value::Value;
 /// A 64-bit hash that mixes a word per step (a folded 128-bit multiply, as in wyhash).
 /// The state hash is most of what an exhaustive search does besides running the model,
 /// and a byte-at-a-time hash made eight multiplications of every integer.
-pub(crate) struct StableHasher(u64);
+pub(crate) struct StableHasher {
+    state: u64,
+    /// Words mixed in: what the hash cost.
+    words: u64,
+}
 
 /// Odd constants from the fractional digits of pi.
 const SEED: u64 = 0x243f_6a88_85a3_08d3;
@@ -39,14 +43,15 @@ const MULTIPLIER: u64 = 0x1319_8a2e_0370_7345;
 
 impl StableHasher {
     pub(crate) fn new() -> StableHasher {
-        StableHasher(SEED)
+        StableHasher { state: SEED, words: 0 }
     }
 
     #[inline]
     fn mix(&mut self, word: u64) {
-        let product = u128::from(self.0 ^ word) * u128::from(MULTIPLIER);
+        let product = u128::from(self.state ^ word) * u128::from(MULTIPLIER);
         // add a constant so that a zero product does not absorb what follows
-        self.0 = ((product as u64) ^ ((product >> 64) as u64)).wrapping_add(SEED);
+        self.words += 1;
+        self.state = ((product as u64) ^ ((product >> 64) as u64)).wrapping_add(SEED);
     }
 }
 
@@ -89,13 +94,13 @@ impl Hasher for StableHasher {
     }
     fn finish(&self) -> u64 {
         // a last round, so that the final word reaches every bit
-        let product = u128::from(self.0) * u128::from(MULTIPLIER);
+        let product = u128::from(self.state) * u128::from(MULTIPLIER);
         (product as u64) ^ ((product >> 64) as u64)
     }
 }
 
-/// Hash of the program state of `rt` (see the module documentation).
-pub(crate) fn program_state(rt: &Runtime) -> u64 {
+/// Hash of the program state of `rt` (see the module documentation), and the words hashed.
+pub(crate) fn program_state(rt: &Runtime) -> (u64, u64) {
     let u = &rt.code.unhashed;
     let mut h = StableHasher::new();
     values(&rt.globals, &mut h);
@@ -124,7 +129,7 @@ pub(crate) fn program_state(rt: &Runtime) -> u64 {
             m.clock.hash(&mut h);
         }
     }
-    h.finish()
+    (h.finish(), h.words)
 }
 
 fn machine(m: &Machine, u: &Unhashed, h: &mut StableHasher) {
@@ -390,7 +395,7 @@ pub(crate) fn value(v: &Value, h: &mut StableHasher) {
             for slot in slots {
                 opt_value(slot.as_ref(), h);
             }
-            free.hash(h);
+            indices(free, h);
         }
         Value::Map(m) => {
             h.write_u8(11);
@@ -406,12 +411,20 @@ pub(crate) fn value(v: &Value, h: &mut StableHasher) {
                     None => h.write_u8(0),
                 }
             }
-            free.hash(h);
+            indices(free, h);
         }
         Value::Foreign(f) => {
             h.write_u8(12);
             h.write_u64(f.hash_value());
         }
+    }
+}
+
+/// Not `Hash` of the slice: that hashes its bytes, which depend on the pointer width.
+fn indices(is: &[usize], h: &mut StableHasher) {
+    h.write_usize(is.len());
+    for &i in is {
+        h.write_usize(i);
     }
 }
 

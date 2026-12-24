@@ -4,11 +4,12 @@
 //! Values have copy semantics in P. Containers are reference counted and copied on write,
 //! which makes assignment cheap while keeping the semantics.
 
-use rustc_hash::{FxHashMap, FxHasher};
+use rustc_hash::FxHashMap;
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
+use crate::checker::statehash::StableHasher;
 use crate::sema::{EventId, PType, Program};
 
 /// A reference to a machine instance as seen by P code (`PMachineValue`).
@@ -110,7 +111,7 @@ impl Hash for Value {
             Value::Set(s) => {
                 let mut h: u64 = 0;
                 for v in s.iter() {
-                    let mut hh = FxHasher::default();
+                    let mut hh = StableHasher::new();
                     v.hash(&mut hh);
                     h = h.wrapping_add(hh.finish());
                 }
@@ -119,7 +120,7 @@ impl Hash for Value {
             Value::Map(m) => {
                 let mut h: u64 = 0;
                 for (k, _) in m.iter() {
-                    let mut hh = FxHasher::default();
+                    let mut hh = StableHasher::new();
                     k.hash(&mut hh);
                     h = h.wrapping_add(hh.finish());
                 }
@@ -154,6 +155,55 @@ pub struct SlotSet {
     /// Insertion stamp of each slot (for Java's `LinkedHashSet` order).
     stamps: Vec<u64>,
     next_stamp: u64,
+}
+
+thread_local! {
+    /// Collection elements copied on this thread (see [`take_copied`]).
+    static COPIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The collection elements [`own`] copied on this thread since the last call.
+pub(crate) fn take_copied() -> u64 {
+    COPIED.with(|c| c.replace(0))
+}
+
+/// How many elements a container copies when it is written while shared.
+pub(crate) trait Elements {
+    fn elements(&self) -> usize;
+}
+
+impl Elements for Vec<Value> {
+    fn elements(&self) -> usize {
+        self.len()
+    }
+}
+
+impl Elements for NamedTuple {
+    fn elements(&self) -> usize {
+        self.values.len()
+    }
+}
+
+impl Elements for SlotSet {
+    fn elements(&self) -> usize {
+        self.slots.len()
+    }
+}
+
+impl Elements for SlotMap {
+    fn elements(&self) -> usize {
+        self.slots.len()
+    }
+}
+
+/// `Rc::make_mut`, counting the elements it copies when the container is shared.
+#[inline]
+pub(crate) fn own<T: Clone + Elements>(rc: &mut Rc<T>) -> &mut T {
+    if Rc::strong_count(rc) > 1 {
+        let n = rc.elements() as u64;
+        COPIED.with(|c| c.set(c.get() + n));
+    }
+    Rc::make_mut(rc)
 }
 
 impl SlotSet {

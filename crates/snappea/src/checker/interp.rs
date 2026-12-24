@@ -14,7 +14,9 @@ use crate::checker::runtime::{
     ActiveIter, Actor, Event, Exception, Exec, ExecOutcome, MachineStatus, OpStatus, Pending, Runtime, SchedKind, Stop,
     Transition,
 };
-use crate::checker::value::{default_value, event_cs_full_name, format_composite, format_exception, NamedTuple, Value};
+use crate::checker::value::{
+    default_value, event_cs_full_name, format_composite, format_exception, own, NamedTuple, Value,
+};
 
 enum Fault {
     Stop,
@@ -186,8 +188,8 @@ fn navigate<'a>(
     for p in path {
         let next: &'a mut Value = match p {
             PathElem::TupleField(i) => match cur {
-                Value::Tuple(t) => Rc::make_mut(t).get_mut(*i as usize).ok_or_else(index_oor)?,
-                Value::NamedTuple(t) => Rc::make_mut(t).values.get_mut(*i as usize).ok_or_else(index_oor)?,
+                Value::Tuple(t) => own(t).get_mut(*i as usize).ok_or_else(index_oor)?,
+                Value::NamedTuple(t) => own(t).values.get_mut(*i as usize).ok_or_else(index_oor)?,
                 Value::Null => return Err(nre()),
                 other => return Err(invalid_cast(other, "PChecker.Runtime.Values.PTuple", prog)),
             },
@@ -200,7 +202,7 @@ fn navigate<'a>(
                         if i < 0 || i as usize >= s.len() {
                             return Err(index_oor());
                         }
-                        &mut Rc::make_mut(s)[i as usize]
+                        &mut own(s)[i as usize]
                     }
                     Value::Null => return Err(nre()),
                     other => return Err(invalid_cast(other, "PChecker.Runtime.Values.PSeq", prog)),
@@ -210,7 +212,7 @@ fn navigate<'a>(
                 let k = &keys[ki];
                 ki += 1;
                 match cur {
-                    Value::Map(m) => match Rc::make_mut(m).get_mut(k) {
+                    Value::Map(m) => match own(m).get_mut(k) {
                         Some(v) => v,
                         None => return Err(key_not_found(&k.to_display(prog))),
                     },
@@ -235,10 +237,10 @@ fn store_at(
     match last {
         PathElem::TupleField(i) => match base {
             Value::Tuple(t) => {
-                *Rc::make_mut(t).get_mut(*i as usize).ok_or_else(index_oor)? = rhs;
+                *own(t).get_mut(*i as usize).ok_or_else(index_oor)? = rhs;
             }
             Value::NamedTuple(t) => {
-                *Rc::make_mut(t).values.get_mut(*i as usize).ok_or_else(index_oor)? = rhs;
+                *own(t).values.get_mut(*i as usize).ok_or_else(index_oor)? = rhs;
             }
             Value::Null => return Err(nre()),
             other => return Err(invalid_cast(other, "PChecker.Runtime.Values.PTuple", prog)),
@@ -249,14 +251,14 @@ fn store_at(
                 if i < 0 || i as usize >= s.len() {
                     return Err(index_oor());
                 }
-                Rc::make_mut(s)[i as usize] = rhs;
+                own(s)[i as usize] = rhs;
             }
             Value::Null => return Err(nre()),
             other => return Err(invalid_cast(other, "PChecker.Runtime.Values.PSeq", prog)),
         },
         PathElem::MapKey => match base {
             Value::Map(m) => {
-                Rc::make_mut(m).set(key.expect("map key").clone(), rhs);
+                own(m).set(key.expect("map key").clone(), rhs);
             }
             Value::Null => return Err(nre()),
             other => return Err(invalid_cast(other, "PChecker.Runtime.Values.PMap", prog)),
@@ -1622,15 +1624,15 @@ impl<'p> Runtime<'p> {
                         // moving the later elements is work too: an endless loop that
                         // inserts into a growing list must reach the work bound
                         shifted = (s.len() - i as usize) as u64;
-                        Rc::make_mut(s).insert(i as usize, value);
+                        own(s).insert(i as usize, value);
                     }
                     Value::Map(m) => {
-                        if !Rc::make_mut(m).add(index.clone(), value) {
+                        if !own(m).add(index.clone(), value) {
                             return Err(duplicate_key(&index.to_display(prog)).into());
                         }
                     }
                     Value::Set(s) => {
-                        Rc::make_mut(s).insert(value);
+                        own(s).insert(value);
                     }
                     Value::Null => return Err(nre().into()),
                     other => return Err(invalid_cast(other, "PChecker.Runtime.Values.PSeq", prog).into()),
@@ -1649,9 +1651,9 @@ impl<'p> Runtime<'p> {
                 };
                 match navigate(target, path, &keys, prog)? {
                     Value::Set(s) => {
-                        Rc::make_mut(s).insert(value);
+                        own(s).insert(value);
                     }
-                    Value::Seq(s) => Rc::make_mut(s).push(value),
+                    Value::Seq(s) => own(s).push(value),
                     Value::Null => return Err(nre().into()),
                     other => return Err(invalid_cast(other, "PChecker.Runtime.Values.PSet", prog).into()),
                 }
@@ -1674,13 +1676,13 @@ impl<'p> Runtime<'p> {
                             return Err(index_oor().into());
                         }
                         shifted = (s.len() - 1 - i as usize) as u64;
-                        Rc::make_mut(s).remove(i as usize);
+                        own(s).remove(i as usize);
                     }
                     Value::Map(m) => {
-                        Rc::make_mut(m).remove(&value);
+                        own(m).remove(&value);
                     }
                     Value::Set(s) => {
-                        Rc::make_mut(s).remove(&value);
+                        own(s).remove(&value);
                     }
                     Value::Null => return Err(nre().into()),
                     other => return Err(invalid_cast(other, "PChecker.Runtime.Values.PSeq", prog).into()),

@@ -41,6 +41,13 @@ pub struct Code {
     pub value_classes: Rc<crate::checker::symmetry::ValueClasses>,
 }
 
+impl Code {
+    /// How many instructions it has.
+    pub(crate) fn size(&self) -> usize {
+        self.funs.iter().flatten().map(|f| f.ops.len()).sum()
+    }
+}
+
 /// Values no check depends on (see [`crate::checker::checked`]), which the
 /// program-state hash (`checker::statehash`) leaves out: they cannot change how
 /// the program continues, so two states that differ only in them have the same futures.

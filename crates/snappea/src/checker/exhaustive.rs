@@ -30,20 +30,20 @@
 //!   transition: each one leaves a state the search explores, so it is recorded when a
 //!   schedule takes it, whether or not the state it reaches is explored again.
 //!
-//! Several workers split one search ([`Split`]). Every worker walks the top of the tree
+//! Several parts split one search ([`Split`]). Every part walks the top of the tree
 //! the same way, down to the first choice where the path has at least
-//! [`Split::TARGET_PER_WORKER`] alternatives per worker. Each such prefix belongs to one
-//! worker, round-robin in the order the walk meets them; a worker cuts the prefixes it
+//! [`Split::TARGET_PER_PART`] alternatives per part. Each such prefix belongs to one
+//! part, round-robin in the order the walk meets them; a part cuts the prefixes it
 //! does not own at their first scheduling point. Below a prefix nothing is filtered, so
-//! the workers share one explored-state cache there ([`Shared`]): a state any worker
-//! reached at the same or a smaller depth is explored (or being explored) by that worker,
-//! and the split search is complete only when every worker's part is. The shared walk
-//! prunes only cycles on the current path: the repeated state's subtree is the
-//! ancestor's, which the workers explore between them.
+//! the parts share the states they explored there after every round ([`Shared`], see
+//! [`crate::checker::rounds`]): a state any part reached at the same or a smaller depth is
+//! explored (or being explored) by that part, and the split search is complete only when
+//! every part is. The shared walk prunes only cycles on the current path: the repeated
+//! state's subtree is the ancestor's, which the parts explore between them.
 //!
-//! The shared cache can hide a cycle from the lasso check of every worker (one worker
+//! The shared states can hide a cycle from the lasso check of every part (one part
 //! prunes at a state another is still exploring, which prunes at a state the first one
-//! is), but not from the fair-cycle analysis: each worker records the transitions it
+//! is), but not from the fair-cycle analysis: each part records the transitions it
 //! takes, and the analysis runs on the combined record once every part is done.
 
 use rustc_hash::FxHashMap;
@@ -55,8 +55,8 @@ use crate::checker::strategy::{Footprint, OpInfo, SharedRandom, Strategy};
 /// A permanent handoff from exhaustive search to sampling in auto mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoHandoff {
-    /// One-based worker number; counts below belong to this worker.
-    pub worker: usize,
+    /// One-based number of the part of the search; counts below belong to this part.
+    pub part: usize,
     /// Completed schedules, including interleaved samples, at the handoff.
     pub after_schedules: usize,
     /// Exhaustive choice points examined at the handoff.
@@ -68,7 +68,7 @@ pub struct AutoHandoff {
 /// Statistics of an exhaustive search.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SearchStats {
-    /// Permanent auto handoffs, one per worker that abandoned exhaustive search.
+    /// Permanent auto handoffs, one per part that abandoned exhaustive search.
     pub auto_handoffs: Vec<AutoHandoff>,
     /// Distinct program states reached at scheduling points.
     pub distinct_states: usize,
@@ -77,8 +77,8 @@ pub struct SearchStats {
     /// Choice points at which the search had more than one alternative to try.
     pub branching_choices: usize,
     /// Prunes that return to a state on the current execution path, rather than
-    /// joining another explored path. Zero after completing a search on one worker
-    /// establishes acyclicity (workers can hide a cycle from each other, see [`Split`]).
+    /// joining another explored path. Zero after completing a search that did not split
+    /// establishes acyclicity (parts can hide a cycle from each other, see [`Split`]).
     pub cycle_prunes: usize,
     /// Cycle prunes at a state where a liveness monitor (one with hot states) was not in
     /// a cold state that the quick lasso check did not report: the cycle was unfair or
@@ -167,44 +167,39 @@ pub struct Cycle {
     pub fair: bool,
 }
 
-/// What the workers of a split search share: the explored-state cache (the smallest
-/// depth each state was reached at) and work budget a finished worker did not use.
+/// The states the parts of a split search explored before the current round, with the
+/// smallest depth each was reached at.
 #[derive(Debug)]
-pub struct Shared {
-    shards: [std::sync::Mutex<FxHashMap<u64, usize>>; 64],
-    spare_work: std::sync::atomic::AtomicU64,
+pub(crate) struct Shared {
+    shards: [std::sync::RwLock<FxHashMap<u64, usize>>; 64],
 }
 
 impl Default for Shared {
     fn default() -> Self {
-        Shared { shards: std::array::from_fn(|_| Default::default()), spare_work: Default::default() }
+        Shared { shards: std::array::from_fn(|_| Default::default()) }
     }
 }
 
 impl Shared {
-    /// Leaves `work` (choices) for workers that run out of their own.
-    pub(crate) fn give_spare_work(&self, work: u64) {
-        self.spare_work.fetch_add(work, std::sync::atomic::Ordering::AcqRel);
+    fn shard(&self, hash: u64) -> &std::sync::RwLock<FxHashMap<u64, usize>> {
+        &self.shards[(hash >> 58) as usize]
     }
 
-    /// Takes up to `max` of the work left by finished workers.
-    pub(crate) fn take_spare_work(&self, max: u64) -> u64 {
-        use std::sync::atomic::Ordering;
-        let mut spare = self.spare_work.load(Ordering::Acquire);
-        loop {
-            let take = spare.min(max);
-            match self.spare_work.compare_exchange_weak(spare, spare - take, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return take,
-                Err(now) => spare = now,
-            }
+    fn depth(&self, hash: u64) -> Option<usize> {
+        self.shard(hash).read().unwrap_or_else(|e| e.into_inner()).get(&hash).copied()
+    }
+
+    /// Adds states. The smallest depth wins, so the order the parts add theirs in does
+    /// not matter.
+    fn add(&self, states: impl Iterator<Item = (u64, usize)>) {
+        for (hash, depth) in states {
+            visit_at(&mut self.shard(hash).write().unwrap_or_else(|e| e.into_inner()), hash, depth);
         }
     }
 
-    /// Records that `hash` was reached at `depth`: `Some(new)` to explore it (`new` when no
-    /// worker reached it before), `None` when it was reached at the same or a smaller depth.
-    fn visit(&self, hash: u64, depth: usize) -> Option<bool> {
-        let mut shard = self.shards[(hash >> 58) as usize].lock().unwrap_or_else(|e| e.into_inner());
-        visit_at(&mut shard, hash, depth)
+    /// Distinct states.
+    pub(crate) fn len(&self) -> usize {
+        self.shards.iter().map(|s| s.read().unwrap_or_else(|e| e.into_inner()).len()).sum()
     }
 }
 
@@ -225,61 +220,73 @@ fn visit_at(depths: &mut FxHashMap<u64, usize>, hash: u64, depth: usize) -> Opti
     }
 }
 
-/// This worker's part of a search split across `workers` workers (see the module docs).
-#[derive(Debug, Clone)]
-pub struct Split {
-    workers: u64,
+/// One part of a split search (see the module docs).
+#[derive(Debug)]
+pub(crate) struct Split {
+    parts: u64,
     index: u64,
-    /// Orders the alternatives of shared choices: the same for every worker.
+    /// Orders the alternatives of shared choices: the same for every part.
     rng: SharedRandom,
     /// Position of the choice that ends the current path's prefix, once it is known.
     prefix_end: Option<usize>,
-    /// The current prefix belongs to this worker.
+    /// The current prefix belongs to this part.
     owned: bool,
     /// Prefixes met so far.
     prefixes: u64,
     shared: std::sync::Arc<Shared>,
+    /// The states this part explored in the current round.
+    explored: FxHashMap<u64, usize>,
 }
 
 impl Split {
-    /// Prefixes per worker: enough for a balanced split, few enough that each worker
+    /// Prefixes per part: enough for a balanced split, few enough that each part
     /// walking them all costs little.
-    pub const TARGET_PER_WORKER: u64 = 8;
+    const TARGET_PER_PART: u64 = 8;
 
-    /// Worker `index` of `workers`; `seed` and `shared` must be the same for every worker.
-    pub(crate) fn new(workers: usize, index: usize, seed: u32, shared: std::sync::Arc<Shared>) -> Split {
+    /// Part `index` of `parts`; `seed` and `shared` must be the same for every part.
+    pub(crate) fn new(parts: usize, index: usize, seed: u32, shared: std::sync::Arc<Shared>) -> Split {
         Split {
-            workers: workers as u64,
+            parts: parts as u64,
             index: index as u64,
             rng: std::rc::Rc::new(std::cell::RefCell::new(crate::checker::random::RandomValueGenerator::new(seed))),
             prefix_end: None,
             owned: true,
             prefixes: 0,
             shared,
+            explored: FxHashMap::default(),
         }
     }
 
-    /// The number of workers splitting the search.
-    pub(crate) fn workers(&self) -> usize {
-        self.workers as usize
+    /// How many parts split the search.
+    pub(crate) fn parts(&self) -> usize {
+        self.parts as usize
     }
 
-    /// What this worker shares with the others.
-    pub(crate) fn shared_state(&self) -> std::sync::Arc<Shared> {
-        self.shared.clone()
+    /// Shows the other parts the states this part explored since the last call.
+    pub(crate) fn share(&mut self) {
+        self.shared.add(self.explored.drain());
+    }
+
+    /// As [`visit_at`], for the states of this part and those shared before the round.
+    fn visit(&mut self, hash: u64, depth: usize) -> Option<bool> {
+        let shared = self.shared.depth(hash);
+        if shared.is_some_and(|d| d <= depth) {
+            return None;
+        }
+        visit_at(&mut self.explored, hash, depth).map(|new| new && shared.is_none())
     }
 
     fn target(&self) -> u64 {
-        self.workers.saturating_mul(Self::TARGET_PER_WORKER)
+        self.parts.saturating_mul(Self::TARGET_PER_PART)
     }
 
     /// The current path just entered a new prefix.
     fn enter_prefix(&mut self) {
-        self.owned = self.prefixes % self.workers == self.index;
+        self.owned = self.prefixes % self.parts == self.index;
         self.prefixes += 1;
     }
 
-    /// The path is still in the part every worker walks.
+    /// The path is still where every part walks.
     fn shared(&self, pos: usize) -> bool {
         self.prefix_end.is_none_or(|end| pos <= end)
     }
@@ -406,7 +413,12 @@ impl ExhaustiveStrategy {
         self.graph.as_ref().and_then(|g| g.unusable())
     }
 
-    /// Explores only this worker's part of a split search.
+    /// Its part of a split search, to share what it explored once this search is dropped.
+    pub(crate) fn take_split(&mut self) -> Option<Split> {
+        self.split.take()
+    }
+
+    /// Explores only one part of a split search.
     pub(crate) fn with_split(mut self, split: Split) -> Self {
         self.split = Some(split);
         self
@@ -444,9 +456,7 @@ impl ExhaustiveStrategy {
         Some(Cycle { start, fair })
     }
 
-    /// Records that this worker reached `hash` at the current depth: `Some(new)` to
-    /// explore it (`new` when it never reached it before), `None` when it reached it at
-    /// the same or a smaller depth.
+    /// [`visit_at`] at the current depth, for a search that is not split.
     fn visit_own(&mut self, hash: u64) -> Option<bool> {
         visit_at(&mut self.visited, hash, self.pos)
     }
@@ -480,7 +490,7 @@ impl ExhaustiveStrategy {
         let mut options = options();
         if let Some(split) = &self.split {
             if !split.owned && !split.shared(self.pos) {
-                // another worker's prefix, cut at the next scheduling point: no choice
+                // another part's prefix, cut at the next scheduling point: no choice
                 // point, so there is nothing to backtrack into
                 self.pos += 1;
                 return options[0];
@@ -498,7 +508,7 @@ impl ExhaustiveStrategy {
         }
         // Try an operation whose step may be local first, and keep the others back until
         // the step shows whether it was (see `note_step`). Not in the part of the tree
-        // every worker of a split search walks: a worker cuts the prefixes of the others
+        // every part of a split search walks: a part cuts the prefixes of the others
         // short, so it does not see all of a step there, and all must split alike.
         let reducible = kind == Kind::Operation && self.local.is_some() && !shared;
         let mut withheld = Vec::new();
@@ -644,7 +654,7 @@ impl Strategy for ExhaustiveStrategy {
 
     fn description(&self) -> String {
         if let Some(s) = &self.split {
-            return format!("pex[split {}/{}]", s.index + 1, s.workers);
+            return format!("pex[split {}/{}]", s.index + 1, s.parts);
         }
         match &self.rng {
             Some(r) => format!("pex[random, seed '{}']", r.borrow().seed),
@@ -668,16 +678,16 @@ impl Strategy for ExhaustiveStrategy {
         if cycle {
             self.stats.cycle_prunes += 1;
         }
-        let explore = if let Some(split) = &self.split {
+        let explore = if let Some(split) = &mut self.split {
             if !split.shared(self.pos) && !split.owned {
                 return false;
             }
             if split.shared(self.pos) {
-                // the shared walk: only path-local (cycle) pruning, the same in every worker
+                // the shared walk: only path-local (cycle) pruning, the same in every part
                 !cycle
             } else {
-                // back to an ancestor, possibly in the shared walk (not in the shared cache)
-                let shared = if cycle { None } else { split.shared.visit(hash, self.pos) };
+                // back to an ancestor, possibly in the shared walk (whose states are not shared)
+                let shared = if cycle { None } else { split.visit(hash, self.pos) };
                 self.stats.distinct_states += usize::from(shared == Some(true));
                 shared.is_some()
             }
@@ -700,6 +710,12 @@ impl Strategy for ExhaustiveStrategy {
         self.state_path.push((self.pos, hash));
         self.path_states.insert(hash);
         true
+    }
+
+    fn share_states(&mut self) {
+        if let Some(split) = &mut self.split {
+            split.share();
+        }
     }
 
     fn live_graph_step(&self) -> Option<usize> {
@@ -750,10 +766,10 @@ impl SearchStats {
         self.liveness_unverified() && self.live_cycle_prunes > 0
     }
 
-    /// Adds another worker's part of a split search: complete only when every part is.
+    /// Adds another part of a split search: complete only when every part is.
     pub(crate) fn combine(&mut self, other: &SearchStats) {
         self.auto_handoffs.extend(other.auto_handoffs.iter().cloned());
-        self.auto_handoffs.sort_by_key(|h| h.worker);
+        self.auto_handoffs.sort_by_key(|h| h.part);
         self.distinct_states += other.distinct_states;
         self.pruned_schedules += other.pruned_schedules;
         self.branching_choices += other.branching_choices;
@@ -827,7 +843,7 @@ mod tests {
     use std::sync::Arc;
 
     /// Every leaf of a tree of `depth` binary choices that `strategy` explores itself (not
-    /// cut as another worker's).
+    /// cut as another part's).
     fn leaves(mut strategy: ExhaustiveStrategy, depth: usize) -> (BTreeSet<Vec<bool>>, ExhaustiveStrategy) {
         let mut out = BTreeSet::new();
         loop {
@@ -842,28 +858,43 @@ mod tests {
     }
 
     #[test]
-    fn split_workers_partition_the_tree() {
+    fn split_parts_cover_the_tree_without_overlap() {
         let rng = |seed| Some(Rc::new(RefCell::new(crate::checker::random::RandomValueGenerator::new(seed))));
         let (all, _) = leaves(ExhaustiveStrategy::new(0, rng(1)), 9);
         assert_eq!(all.len(), 512);
-        for workers in [2, 3, 4, 7] {
+        for parts in [2, 3, 4, 7] {
             let shared = Arc::new(Shared::default());
             let mut union = BTreeSet::new();
             let mut sizes = Vec::new();
-            for index in 0..workers {
-                // each worker orders its own part differently; the shared walk is the same
-                let split = Split::new(workers, index, 99, shared.clone());
+            for index in 0..parts {
+                // each part orders its own part differently; the shared walk is the same
+                let split = Split::new(parts, index, 99, shared.clone());
                 let (part, s) = leaves(ExhaustiveStrategy::new(0, rng(index as u32)).with_split(split), 9);
                 assert!(s.stats.finished);
                 sizes.push(part.len());
-                assert!(part.is_disjoint(&union), "{workers} workers overlap");
+                assert!(part.is_disjoint(&union), "{parts} parts overlap");
                 union.extend(part);
             }
-            assert_eq!(union, all, "{workers} workers miss leaves");
-            // round-robin over at least 8 prefixes per worker: no part is more than twice
+            assert_eq!(union, all, "{parts} parts miss leaves");
+            // round-robin over at least 8 prefixes per part: no part is more than twice
             // another
             assert!(sizes.iter().max().unwrap() <= &(2 * sizes.iter().min().unwrap()), "{sizes:?}");
         }
+    }
+
+    #[test]
+    fn parts_see_what_others_explored_only_once_it_is_shared() {
+        let shared = Arc::new(Shared::default());
+        let mut a = Split::new(2, 0, 1, shared.clone());
+        let mut b = Split::new(2, 1, 1, shared.clone());
+        assert_eq!(a.visit(7, 5), Some(true));
+        assert_eq!(a.visit(7, 5), None);
+        assert_eq!(b.visit(7, 3), Some(true), "part a has not shared state 7");
+        b.share();
+        a.share();
+        assert_eq!(shared.len(), 1);
+        assert_eq!(a.visit(7, 3), None, "the smallest depth wins, whoever shares last");
+        assert_eq!(a.visit(7, 2), Some(false), "a smaller depth reaches more under a bound");
     }
 
     #[test]

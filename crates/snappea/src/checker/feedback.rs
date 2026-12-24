@@ -95,13 +95,18 @@ fn sample_geometric(p: f64, random: f64) -> i32 {
     if p == 1.0 {
         return 1;
     }
-    sample_geometric_upstream(p, random).max(1)
+    // not the platform's `ln`: its last digit differs between platforms, and the result with it
+    geometric(libm::log(1.0 - random), libm::log(1.0 - p)).max(1)
 }
 
 /// `Utils.SampleGeometric`, including its p=1 zero-length mutation bug. Keep the
 /// upstream random stream for snappea-compat; native checking uses the corrected form.
 fn sample_geometric_upstream(p: f64, random: f64) -> i32 {
-    let r = ((1.0 - random).ln() / (1.0 - p).ln()).ceil();
+    geometric((1.0 - random).ln(), (1.0 - p).ln())
+}
+
+fn geometric(ln_random: f64, ln_p: f64) -> i32 {
+    let r = (ln_random / ln_p).ceil();
     if r.is_nan() {
         0
     } else {

@@ -100,7 +100,7 @@ impl QLearningStrategy {
     /// value, which leaves the distribution unchanged but cannot underflow to all zeros.
     fn choose_index(&mut self, q: &[f64]) -> usize {
         let max = q.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let weights: Vec<f64> = q.iter().map(|v| (v - max).exp()).collect();
+        let weights: Vec<f64> = q.iter().map(|v| libm::exp(v - max)).collect();
         let sum: f64 = weights.iter().sum();
         let r = self.rng.borrow_mut().next_double();
         let mut cumulative = 0.0;
