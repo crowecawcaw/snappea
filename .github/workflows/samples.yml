@@ -34,9 +34,9 @@ jobs:
           key: samples
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build this checkout's checker
-        run: cargo build -p snappea --bin snappea --locked
+        run: cargo build --release -p snappea --bin snappea --locked
       - name: Check every sample in ${{ matrix.group }}
-        run: python3 examples/samples/check_samples.py "${{ matrix.group }}"
+        run: python3 examples/samples/check_samples.py "${{ matrix.group }}" --snappea "$PWD/target/release/snappea"
       - uses: actions/upload-artifact@v7
         if: always()
         with:

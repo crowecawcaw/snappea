@@ -695,7 +695,7 @@ pub(in crate::cli) fn run_check(
     summary["scenario_gaps"] = json!(scenario_gaps.len());
     summary["lint_failed"] = json!(lint_failed.is_some());
     if let Some(lint) = &lint_failed {
-        if failed == 0 {
+        if failed == 0 && cut_short.is_none() {
             summary["status"] = json!("lint_failed");
             summary["message"] = json!(lint.summary);
         } else {
@@ -774,6 +774,8 @@ pub(in crate::cli) fn run_check(
                 "{} of {} test case{} failed and {} in {}{}{}. Fix the bugs first (replay each with the command above), then fix or suppress the lint findings. Output: {}/",
                 failed, n, plural(n), lint_part, elapsed, memory, skipped, out
             )
+        } else if let Some(stop) = cut_short {
+            format!("{} in {}{}, and lint failed. Output: {}/", cut_short_message(stop), elapsed, memory, out)
         } else {
             let incomplete = if incomplete > 0 {
                 format!("; {}", unproved(incomplete, unsettled))

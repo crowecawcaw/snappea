@@ -84,7 +84,7 @@ machine TwoReadersOneWriter {
 
 // Generated: each reader reads once or twice and the writer writes once or twice, so
 // hits on a filled cache, a second invalidation, and leases revoked by either write
-// all appear. Sampled within the time budget.
+// all appear. Sampled within the effort limit.
 machine GeneratedWorkload {
   start state Init {
     entry {

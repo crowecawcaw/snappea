@@ -379,6 +379,13 @@ fn a_check_that_reaches_the_timeout_fails_as_unfinished() {
     assert_eq!(snappea(&mut h, &args), 1);
     assert!(h.stdout.contains("The check did not finish: it reached --timeout"), "{}", h.stdout);
     assert!(h.stderr.contains("Raise or drop --timeout") || h.stdout.contains("Raise or drop --timeout"));
+
+    // a lint failure does not hide it
+    h.add_file("m.p", "event eUnused; machine M { start state S { entry { assert $ == $; } } } test tc [main=M]: {M};");
+    let args = ["check", "m.p", "--timeout", "2s", "--no-mutation"];
+    assert_eq!(snappea(&mut h, &args), 2, "{}{}", h.stdout, h.stderr);
+    assert!(h.stdout.contains("The check did not finish: it reached --timeout"), "{}", h.stdout);
+    assert!(h.stdout.contains("lint failed"), "{}", h.stdout);
 }
 
 #[test]

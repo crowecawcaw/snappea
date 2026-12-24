@@ -499,6 +499,7 @@ pub(in crate::cli) fn print_case(
             StoppedBy::EffortLimit => format!("no bug found, not settled at {} effort", effort.name()),
             StoppedBy::Timeout => "not finished: time limit reached".into(),
             StoppedBy::MemoryLimit => "not finished: memory limit reached".into(),
+            StoppedBy::LivenessUnverified => "no bug found, liveness not verified".into(),
             StoppedBy::ScheduleLimit | StoppedBy::Bug => "no bug found".into(),
         };
         // how much was searched is detail: the rest says what it amounts to
@@ -558,6 +559,12 @@ pub(in crate::cli) fn print_case(
                         host.out_line(&format!("      hint: shrink or split the test so each part settles: {SHRINK}"));
                     }
                 }
+            }
+            StoppedBy::LivenessUnverified => {
+                host.out_line(
+                    "      note: every schedule was checked for safety, but not whether a hot state can last forever",
+                );
+                host.out_line(&format!("      hint: shrink the test: {SHRINK}"));
             }
             _ => {}
         }

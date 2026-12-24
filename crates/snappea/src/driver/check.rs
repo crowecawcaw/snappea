@@ -710,6 +710,8 @@ pub enum StoppedBy {
     /// It did the work its effort level allows, and new behavior was still turning up or
     /// an exhaustive search was not finished.
     EffortLimit,
+    /// It explored every schedule, but could not decide whether a hot state can last.
+    LivenessUnverified,
     /// It explored the schedules asked for.
     ScheduleLimit,
     /// The time limit. What it found depends on the machine.
@@ -726,6 +728,7 @@ impl StoppedBy {
             StoppedBy::Proved => "proved",
             StoppedBy::Settled => "settled",
             StoppedBy::EffortLimit => "effort_limit",
+            StoppedBy::LivenessUnverified => "liveness_unverified",
             StoppedBy::ScheduleLimit => "schedule_limit",
             StoppedBy::Timeout => "timeout",
             StoppedBy::MemoryLimit => "memory_limit",
@@ -745,6 +748,9 @@ impl StoppedBy {
             Ended::Cancelled => StoppedBy::Timeout,
             Ended::Settled => StoppedBy::Settled,
             Ended::CostLimit => StoppedBy::EffortLimit,
+            Ended::Finished if res.exhaustive.as_ref().is_some_and(|x| x.finished && x.liveness_unverified()) => {
+                StoppedBy::LivenessUnverified
+            }
             Ended::Finished | Ended::Bugs => StoppedBy::ScheduleLimit,
         }
     }

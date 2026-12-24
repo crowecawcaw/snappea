@@ -84,8 +84,14 @@ pub fn runaway(hits: usize, schedules: usize, leading: usize, baseline: f64) -> 
     if baseline > 0.4 {
         return false;
     }
-    let row = leading >= 2 && baseline.powi(leading as i32) < 0.01;
+    let row = leading >= 2 && chance_of_row(baseline, leading) < 0.01;
     row || (schedules >= RUNAWAY_SAMPLE && hits * 10 >= schedules * 9)
+}
+
+/// `share` to the power of `leading`. Not `powi`, whose rounding depends on the platform.
+fn chance_of_row(share: f64, leading: usize) -> f64 {
+    // below 0.4 it is negligible long before this many
+    std::iter::repeat_n(share, leading.min(64)).product()
 }
 
 /// How many times the longest schedule of the unchanged model that ended a mutant's
@@ -520,7 +526,8 @@ impl Report {
             .collect();
         if !short.is_empty() {
             out.push(format!(
-                "Not fully tested: the effort limit stopped these mutants before {} schedules per test case, before any test case failed (they do not fail the check):",
+                "Not fully tested: the {} limit stopped these mutants before {} schedules per test case, before any test case failed (they are not counted as undetected):",
+                if self.stopped_by == Some(StoppedBy::Timeout) { "time" } else { "effort" },
                 self.budget
             ));
             for (m, schedules) in short.iter().take(shown) {
@@ -1474,10 +1481,7 @@ impl<'a> Mutants<'a> {
                 let tx = tx.clone();
                 Box::new(move || {
                     let mut screen = None;
-                    while let Some((i, turn)) = queue.next() {
-                        let Some(r) = self.turn(i, &turn, &mut screen, &mut Flag(&queue.closed)) else { break };
-                        let _ = tx.send((i, turn, r));
-                    }
+                    work(queue, &tx, &mut |i, turn| self.turn(i, turn, &mut screen, &mut Flag(&queue.closed)));
                 }) as Job<'_>
             })
             .collect();
@@ -1670,6 +1674,21 @@ impl Drop for Close<'_> {
         let _waiting = self.0.waiting.lock();
         self.0.closed.store(true, Ordering::Relaxed);
         self.0.changed.notify_all();
+    }
+}
+
+/// Takes turns from the queue and sends their results until it is closed.
+fn work(
+    queue: &Queue,
+    results: &mpsc::Sender<(usize, Turn, TurnResult)>,
+    take: &mut dyn FnMut(usize, &Turn) -> Option<TurnResult>,
+) {
+    // a worker that panics never sends its result: without this the others wait for more
+    // turns, and the count for the result, forever
+    let _close = Close(queue);
+    while let Some((i, turn)) = queue.next() {
+        let Some(r) = take(i, &turn) else { break };
+        let _ = results.send((i, turn, r));
     }
 }
 
@@ -1923,6 +1942,28 @@ mod tests {
 
     fn state(tests: usize) -> State {
         State::new((0..tests).collect(), vec![false; tests])
+    }
+
+    #[test]
+    fn a_panicking_worker_ends_the_others() {
+        let queue = Queue::default();
+        let turn = state(1).next_turn(SCHEDULES).unwrap();
+        queue.waiting.lock().unwrap().insert((0, 0, 0), turn);
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|s| {
+            let workers: Vec<_> = (0..3)
+                .map(|_| {
+                    let (tx, queue) = (tx.clone(), &queue);
+                    s.spawn(move || work(queue, &tx, &mut |_, _| panic!("a turn panics")))
+                })
+                .collect();
+            drop(tx);
+            let ended = rx.recv_timeout(Duration::from_secs(20)).map(|_| ());
+            // so that a failure is reported instead of hanging this test
+            drop(Close(&queue));
+            assert_eq!(ended, Err(mpsc::RecvTimeoutError::Disconnected), "the other workers still wait");
+            assert_eq!(workers.into_iter().filter_map(|w| w.join().err()).count(), 1);
+        });
     }
 
     fn pass_with(state: &mut State, budget: usize, complete: bool) -> Turn {

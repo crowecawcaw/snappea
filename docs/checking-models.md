@@ -241,6 +241,7 @@ Each passing test case's line gives a verdict (`stopped_by` in JSON):
 | `proved` | `proved` | Every schedule was checked. | Nothing. |
 | `no bug found, search settled` | `settled` | Not every schedule, but most of the search reached no new coverage. | Nothing. For a proof, shrink the test. |
 | `no bug found, not settled at medium effort` | `effort_limit` | The search reached the effort limit while new coverage was still turning up, or before its exhaustive search finished. | Shrink the test, or run it with the `--effort` the hint gives. |
+| `no bug found, liveness not verified` | `liveness_unverified` | Every schedule was checked for safety, but the search could not decide whether a hot state can last forever. | Shrink the test. |
 
 For other test cases `stopped_by` is `bug`, `timeout` or `memory_limit`.
 
@@ -280,7 +281,7 @@ most schedules reach the same few states (`distinct_states` in JSON). Reduce the
 modeling`. An early stop means the search is
 incomplete, even if it found no bugs. A missing required coverage
 point also fails the check, with the same status as a model bug; the report says when
-coverage was not reached within the run budget. [What fails a check](#what-fails-a-check)
+coverage was not reached. [What fails a check](#what-fails-a-check)
 lists every exit status. The result distinguishes exhaustive completion from an
 incomplete search.
 
