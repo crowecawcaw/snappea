@@ -34,7 +34,7 @@ From the repository root:
 ```sh
 cargo build -p snappea --bin snappea
 cd examples/model
-../../target/debug/snappea check tcAtomicReserve --timeout 1m
+../../target/debug/snappea check tcAtomicReserve
 ../../target/debug/snappea check tcCheckThenReserve
 ```
 

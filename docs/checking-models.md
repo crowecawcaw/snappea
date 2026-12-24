@@ -8,6 +8,7 @@ questions:
   - "Does a failing test case report every spec it violates, or only the first?"
   - "What do the scenario coverage terms mean, and when does a scenario fail a check?"
   - "What happens when a check nears its memory limit?"
+  - "How far does a check search, and does its result repeat on another machine?"
 ---
 
 # Checking P models
@@ -16,9 +17,9 @@ Run `snappea` in a folder with a `.pproj` file:
 
 ```sh
 snappea tests                                   # list the test cases
-snappea check                                   # check every test, 10 seconds in all
+snappea check                                   # check every test case
 snappea check tcMyTest                          # one test case
-snappea check 'tcMy*' --timeout 5m               # matching tests, up to 5 minutes each
+snappea check 'tcMy*' --effort high              # matching tests, searched further
 snappea check model.p tcMyTest                  # explicit sources
 snappea replay PCheckerOutput/tcMyTest/bug.schedule
 ```
@@ -31,15 +32,16 @@ case failed, else 2. Run `snappea check lint` to inspect the findings without ex
 foreign (`.cs`, `.java`) files also fails, since snappea cannot run them and the check
 would leave that code out; pass `--ignore-foreign-files` to check the P model anyway.
 It selects search strategies automatically.
-It starts with exhaustive search so small finite models can finish; with several
-workers, each explores its own part of the schedules.
+It starts with exhaustive search so small finite models can finish. A search that takes
+more than a moment goes on in eight parts, whatever the number of workers, each exploring
+its own part of the schedules.
 After each 1,024 controlled choices it checks whether the unexplored frontier is
 small, state-cache pruning is keeping up with new states, or a shrinking frontier
 is projected to finish within another 4,096 choices. If none applies, it releases
 the exhaustive search and continues with an adaptive scheduling portfolio. Narrow frontiers
 (up to 256 untried alternatives) get the bounded probe to reach deeper recovery stages. The 16,384-choice stall budget renews while cache pruning keeps up with new states;
-workers share renewals and unused budget, since they share the state cache.
-Memory is bounded per worker: once a worker has added a million states to the shared
+the parts share renewals and unused budget, since they share the state cache.
+Memory is bounded per part: once a part has added a million states to the shared
 state cache, or retains a million choice alternatives (`MAX_STATES` and
 `MAX_ALTERNATIVES` in `checker/auto.rs`), auto hands off to the portfolio; hitting a
 step bound does too.
@@ -113,7 +115,7 @@ A completed exhaustive search ends the run early. Timed models are searched the 
 way: the state cache compares clocks too, so a timed model that ends can finish its
 search. One that loops never returns to an explored state, since clocks only grow; it
 is sampled, and its test line says `timed model: sampled`
-(`"incomplete_reason": "timed_model_sampled"` in JSON). Models with foreign functions
+(`"time_tracked": true` in JSON). Models with foreign functions
 start directly with feedback, unless their implementation declares itself searchable
 (`ForeignFunctions::searchable` in the [Rust library](library.md)). Stalling
 changes strategy; it never certifies a model as safe.
@@ -160,12 +162,12 @@ cold state.
 
 The saved schedule ends with the cycle and names its start in a `--snappea-lasso:<step>`
 header; `snappea replay` checks that the end returns to that state. The verdict is the
-same on any number of workers: they share one explored-state cache and their records
-are combined before the analysis. Cycles through states where every liveness monitor is
+same on any number of workers: the parts of the search share the states they explored,
+and their records are combined before the analysis. Cycles through states where every liveness monitor is
 cold do not count.
 
 Liveness is verified only by a search that explored every state: one stopped by the
-time limit, the depth bound or auto's handoff to sampling leaves it unverified, and the
+effort limit, the depth bound or auto's handoff to sampling leaves it unverified, and the
 test case is reported incomplete. The record costs memory only for tests with hot spec
 states, roughly 100 bytes per explored state; a record that outgrows its budget (3
 million states and transitions) is dropped, the search finishes for safety, and auto
@@ -198,63 +200,84 @@ condition, send or spec depends on (the values the `unchecked-state` lint report
 a value cannot change what happens next, so a write-only counter neither keeps the
 search from finishing nor hides a cycle.
 
-By default the selected test cases **share 10 seconds**: each gets the time left divided
-by the test cases left. A test case stops early (`coverage_stopped_growing` in JSON)
-once its search settled: no schedule in the second half of its schedules reached new
-coverage, after at least 200 schedules and a quarter of its share. The time it leaves
-goes to the test cases after it. This keeps a check of a large
-model fast enough to run after every change, but explores less: the Raft tutorial's
-known bug is found in about 6 of 10 such runs, and every time with `--timeout 10s`.
-`--timeout` gives each test case its own fixed limit instead, with no early stop; set
-it before trusting a pass on a large model. A test case whose exhaustive search is
-still running never stops early for coverage: finishing the search proves more than
-sampling finds.
+### Effort and repeatable results
 
-Each passing test case's line gives a verdict (`verdict` in JSON):
+`--effort` sets how far a check searches:
+
+| Level | When to use it | Most work per test case | Most work for all mutants |
+|---|---|---|---|
+| `low` | While editing a model. | 3 | 20 |
+| `medium` (default) | Before finishing a change, and in CI. | 15 | 120 |
+| `high` | Nightly, or before relying on a critical design. | 150 | 1,200 |
+
+The work is counted, not timed: schedules, scheduling steps, executed instructions, and
+collection elements copied and hashed. One unit is about a second of one core of a 2025
+cloud machine, so with four cores a test case at `medium` takes about 5 seconds at most,
+and longer on a slower machine. Most test cases end long before the limit:
+
+- A search that explored every schedule ends: the test case is **proved**.
+- A sampled search ends once it **settled**: at `medium`, after at least 500 schedules
+  and three times as many as it had run when it last reached new coverage (200 and two
+  times at `low`, 2,000 and five times at `high`). A test case whose exhaustive search
+  is still running never settles: finishing the search proves more than sampling finds.
+
+Each test case has its own limit, so its result does not depend on which others run.
+
+**The result is the same on every machine**, for the same snappea version, sources,
+options and seed: the verdicts, the bugs and their schedules, the schedule counts, the
+coverage and the mutants detected. The number of workers, the load on the machine and
+its speed change only the time a check takes. Three things can end a check early on one
+machine and not on another: `--timeout`, the memory limit, and an interrupt. A check cut
+short by the first two fails as unfinished (exit 1), so it is never taken for a pass.
+
+`--timeout` is a safety limit on the whole command, for example to stop a CI job before
+the runner does. There is none by default. It is not a way to search less or more: use
+`--effort`.
+
+Each passing test case's line gives a verdict (`stopped_by` in JSON):
 
 | Text | JSON | Meaning | What to do |
 |---|---|---|---|
 | `proved` | `proved` | Every schedule was checked. | Nothing. |
-| `no bug found, search settled` | `settled` | Not every schedule, but the second half of the search reached no new coverage. | Nothing. For a proof, shrink the test. |
-| `no bug found, still finding new behavior` | `finding_new_behavior` | New coverage was still turning up when the search stopped. | Run longer once, with the `--timeout` the hint gives. |
-| `no bug found` | `unjudged` | The search stopped with nothing to judge by: memory ran out, or coverage was not tracked. | Follow the hint, if any. |
+| `no bug found, search settled` | `settled` | Not every schedule, but most of the search reached no new coverage. | Nothing. For a proof, shrink the test. |
+| `no bug found, not settled at medium effort` | `effort_limit` | The search reached the effort limit while new coverage was still turning up, or before its exhaustive search finished. | Shrink the test, or run it with the `--effort` the hint gives. |
+
+For other test cases `stopped_by` is `bug`, `timeout` or `memory_limit`.
 
 A settled search is evidence, not proof: it sampled a model too large to check in
-full, and stopped finding anything new. Its note names the machines that are ready at
-the most scheduling points; reduce those first to shrink the test. The hint for a
-search that is still finding new behavior suggests at most `--timeout 1m`. One that
-has not settled after longer is too large to, and the hint says to shrink or split
-the test instead. The summary counts the test cases not proved, settled or not.
-Schedule and worker counts are in JSON, and in the text with `-v`.
+full, and stopped finding anything new. Settling is judged by coverage, so a rare bug in
+code already covered can remain: one failing test case of the Raft tutorial settles
+without its bug for 2 of 10 seeds at `medium`, and 4 of 10 at `low`. Its note names the
+machines that are ready at the most scheduling points; reduce those first to shrink the
+test. A test case that is not settled passes, and the summary counts it. At `high`, the
+hint says to shrink or split the test instead. Schedule counts are in JSON, and in the
+text with `-v`.
 
-A passing test case that did not cover every schedule says why, with
-`incomplete_reason` in JSON:
+### Incomplete searches
 
-- `exhaustive_search_unfinished`: the exhaustive search was still running when time
-  ran out (`untried_alternatives` counts those left on its current path). How much
-  more time would finish it cannot be projected reliably: the state cache makes later
-  branches much cheaper than earlier ones, and the search hands off to sampling at its
-  memory bound (see above).
-- `sampled`: auto handed off to sampling, or a sampling strategy was selected.
-- `timed_model_sampled`: as above, for a timed model.
-- `memory_limit`: the process neared its memory limit, so the search stopped
-  (`memory_limit_reached` in JSON gives `used_mb` and `limit_mb`). The search stops at
-  three quarters of the limit: the container's (cgroup) memory limit, or else the
-  machine's memory. The hint suggests shrinking the test's bounds (fewer machines,
-  retries or faults) or splitting the model into smaller test cases.
+A test case stopped while its exhaustive search was still running has
+`untried_alternatives` in JSON, those left on its current path. How much more work would
+finish it cannot be projected reliably: the state cache makes later branches much cheaper
+than earlier ones, and the search hands off to sampling at its memory bound (see above).
+
+A search also stops when the process nears its memory limit (`memory_limit_reached` in
+JSON gives `used_mb` and `limit_mb`): at three quarters of the container's (cgroup) memory
+limit, or else of the machine's memory. The check then fails as unfinished. The hint
+suggests shrinking the test's bounds (fewer machines, retries or faults) or splitting the
+model into smaller test cases.
 
 When auto abandons exhaustive search, `auto_handoffs` in JSON (and the text with
-`-v`) report the reason and point of the handoff for each worker: its completed schedules (including
+`-v`) report the reason and point of the handoff for each part of the search: its completed schedules (including
 interleaved samples) and exhaustive choices. Reasons distinguish resource limits,
 a large frontier that is not converging, a depth bound, non-repeatable execution,
-and unverified liveness. Giving a parked search more time runs more samples; it
+and unverified liveness. Giving a parked search more effort runs more samples; it
 does not resume exhaustive search. Temporary sampling probes are not handoffs.
 
 JSON shows where schedules branch, averaged per schedule: the scheduling points with
 a choice, the machines ready to run at them, and the `$`/`choose` choices each machine
 made (`branching`; `-v` prints it in the text). With `-v` the text also notes when
 most schedules reach the same few states (`distinct_states` in JSON). Reduce the top machines first; see `snappea guide
-modeling`. A timeout or early stop means the search is
+modeling`. An early stop means the search is
 incomplete, even if it found no bugs. A missing required coverage
 point also fails the check, with the same status as a model bug; the report says when
 coverage was not reached within the run budget. [What fails a check](#what-fails-a-check)
@@ -268,7 +291,7 @@ and `observations` (one field on one instance at one sampled point).
 
 This evidence samples one in 32 scheduling points of the schedules the branching
 counts sample, plus each such schedule's final snapshot. Ranges combine instances,
-schedules and workers, including bounded/pruned prefixes; they can miss peaks.
+schedules and parts of the search, including bounded/pruned prefixes; they can miss peaks.
 Only lengths are retained, never elements or cached states. Nested collections and
 locals are not profiled. A large range does not prove a collection grows forever,
 estimate memory use, or establish that the field caused the large search. Use it to
@@ -279,8 +302,8 @@ these statistics does not change state hashing, scheduling choices, or search li
 ### What fails a check
 
 Exit status: 0 nothing failed; 1 a bug, a required coverage gap, an undetected
-mutant or, with --strict or --deny mutation, an untested one; 2 an error, or
-blocking lint findings with no bug.
+mutant (with --strict or --deny mutation, also an untested one), or a check stopped by
+its time or memory limit; 2 an error, or blocking lint findings with no bug.
 
 Besides bugs, `snappea check` reports three kinds of findings. Each one either fails
 the check or is reported as a warning:
@@ -310,7 +333,7 @@ fails for a single run, use `--warn <check>` or `--deny <check>` (repeatable; `a
 names every check). They apply in order, and the last one naming a check wins, so
 `--warn all --deny mutation` warns on all but mutation. Every check fails by default;
 `--deny mutation` (or `--deny all`, which names it too) also fails on mutants left
-untested, such as those the time limit stopped, so use it for a final check:
+untested, such as those the effort limit stopped, so use it for a final check:
 
 ```sh
 snappea check --warn lint        # run coverage and mutation testing before addressing lints
@@ -326,28 +349,27 @@ warnings before relying on a passing result. The [playground](../web/README.md) 
 unless "Strict checks" is ticked.
 
 Workers run in parallel, one per available CPU core by default; `-j N` limits resource
-use. Workers split exhaustive search between them, each taking its own part of the
-schedules, and share the states already explored. The first bug, or every worker
-completing its part, stops the run. `--seed` sets their starting seeds, but worker
-timing can change which bug wins and how many schedules run. Bug schedules record the
-choices and replay exactly, whatever the worker count.
+use. They run the parts of the search in rounds, and combine what the parts found after
+each round in a fixed order, so the number of workers and their timing do not change the
+result (see [exploration](#effort-and-repeatable-results)). Bug schedules record the choices and replay
+exactly.
 
-Schedule counts depend on the order the search tries alternatives, which the seed
-sets. Without `--seed` each run picks a new seed, so `all N schedules` differs between
-runs of the same model; the number of distinct states it reached (`distinct_states` in
-JSON) does not, for a given worker count. With `--seed` and `-j 1`, a search that ends
-before its time limit repeats its counts exactly. A time limit, the shared budget and
-several workers make counts depend on timing; under the shared budget, which test
-cases run together also changes each one's share. Paste `distinct_states`, or pass
-`--seed` and `-j 1`, when a document needs a count readers can reproduce.
-`-v` shows progress and statistics and uses one worker; its
+`--seed` sets the order the search tries alternatives, and so the number of schedules a
+proof takes. It is 1 unless given, so a check repeats. `--seed random` explores other
+schedules on every run, for example in a nightly job, and prints the seed it picked;
+`summary.seed` has it in JSON, next to `summary.effort` and `summary.version`.
+A document that quotes a schedule count needs the version too: a new version may search
+in another order.
+`-v` explores each test case in one search, not in parts, so its counts differ from a run
+without it, and a bug may be found at another schedule.
+It shows progress and statistics and uses one worker; its
 `verbose.trace.json` keeps the first 500 schedules.
 
 While a check runs, `snappea check` shows how far it has got on stderr. On a terminal
 that is a status line, redrawn in place and cleared when each test case ends:
 
 ```text
-Checking tcBank (2/5): 12,400 schedules, 3.1s of 10s
+Checking tcBank (2/5): 12,400 schedules, 3.1s
 ```
 
 In CI (`CI` set) the same line prints every 30 seconds, so the log shows the run is
@@ -357,13 +379,12 @@ printed, and with `-v` the schedule log replaces it. `--progress off` turns it o
 agent watching a long check:
 
 ```json
-{"phase":"check","test_case":"tcBank","test":2,"tests":5,"schedules":12400,"schedule_limit":null,"bugs":0,"workers":8,"elapsed":3.1,"time_limit":10.0,"done":false}
+{"phase":"check","test_case":"tcBank","test":2,"tests":5,"schedules":12400,"schedule_limit":null,"bugs":0,"elapsed":3.1,"time_limit":null,"done":false}
 ```
 
 Mutation testing reports `{"phase":"mutation","detected":3,"mutants":12,...}`. The
 last update of each phase has `"done":true` and the counts the result reports. Progress
-never estimates time left: the fraction shown is against `--timeout` or the schedule
-limit. The [playground](../web/README.md) and the [Rust library](library.md) get the
+never estimates time left: a fraction is shown only against `--timeout`. The [playground](../web/README.md) and the [Rust library](library.md) get the
 same updates.
 
 Each test case's files go to `PCheckerOutput/<test>/`, replacing the previous run's:
@@ -405,9 +426,9 @@ error: got type: string, expected: int
 ```
 $ snappea check
 Checking Inventory: 2 test cases
-ok    tcAtomicReserve (proved, 1.22s)
+ok    tcAtomicReserve (proved, 0.21s)
       Coverage: 4/4 states, 46/54 statements, 8/12 branches, 9/17 event handlers, 13/18 condition outcomes, 1/4 transition pairs
-FAIL  tcCheckThenReserve (bug found after 1 schedule; 15098 searched, 4 workers, 1.03s)
+FAIL  tcCheckThenReserve (bug found after 1 schedule; 35773 searched, 0.34s)
       Assertion Failed: PSpec/inventory.p:27:7 reservation exceeds available stock
       also hot at this point (context; these specs have not failed): OrdersAnswered in 'Waiting'
       Replay: snappea replay PCheckerOutput/tcCheckThenReserve/bug.schedule
@@ -426,7 +447,7 @@ Code coverage (required after exemptions): 41/41 statements, 6/6 branches, 9/9 e
 A clean required coverage gate with exemptions does not establish complete code or behavioral coverage.
 Mutation testing skipped: a test case failed.
   help: tcCheckThenReserve found a bug. If it is a negative control that should fail, put `// snappea: expect-bug "<failure text>"` before it; mutation testing then runs with the passing test cases. Otherwise fix the bug first.
-1 of 2 test cases failed in 2.26s, peak memory 77 MB. Output: PCheckerOutput/
+1 of 2 test cases failed in 0.55s, peak memory 77 MB. Output: PCheckerOutput/
 ```
 
 A test case that finds a bug writes its files to `PCheckerOutput/<test>/`, replacing
@@ -447,7 +468,7 @@ top-level `summary` says first what happened: `status` is `tests_failed`,
 or `passed`, with counts for each outcome. `summary.uncovered` lists up to five required
 sites that never ran (`uncovered_more` counts the rest). `mutants_undetected` counts
 the mutants no test case caught that fail the check. `mutants_not_tested` and `mutants_under_searched` count
-mutants the time limit left without a first turn or without their full budget,
+mutants the effort limit left without a first turn or without their full budget,
 `mutants_unreached` mutants of code no passing test case ran (counted as untested only in `check mutation`: `snappea check` reports that code as coverage gaps),
 and `mutants_failed_to_run` mutants the checker could not run; they change `status` only
 under `--strict` (and in `check mutation`), where an untested mutant is not a
@@ -493,17 +514,15 @@ To check whether a negative control consistently finds the same defect, use expl
 seeds:
 
 ```sh
-snappea check 'tcBug*' --expect-bug-seeds 1,2,3 --workers 1 --timeout 10s
+snappea check 'tcBug*' --expect-bug-seeds 1,2,3
 ```
 
 `--expect-bug-seeds` accepts 2–32 distinct unsigned 32-bit seeds. It repeats only
 selected tests marked `expect-bug`; positive tests still run once using `--seed` as
 usual. Every repeated run must match its declared failure. Each seed gets its own
 `<out>/<test>/seed-<N>/` replay/artifact directory so later runs do not overwrite
-earlier evidence. `--timeout` applies to each seed run; without it, all runs share
-the existing suite budget. Test-case counts include repeated runs, and each repeated
-JSON test case carries `seed`. Use `--workers 1` to isolate seed effects; parallel
-workers can change which failure is found first.
+earlier evidence. Each seed run gets the full effort. Test-case counts include repeated
+runs, and each repeated JSON test case carries `seed`.
 
 `expected_bug_seed_checks` groups the results by test case. `consistent` means all
 requested seeds matched and reported the same captured identity; `different_failures`
@@ -653,7 +672,7 @@ do this, both only in `snappea check` (`snappea-compat` keeps upstream's output)
   `bug-<n>.txt` and `bug-<n>.schedule`:
 
   ```
-  FAIL  tcBoth (bug found after 1 schedule; 24 searched, 4 workers, 1.01s)
+  FAIL  tcBoth (bug found after 1 schedule; 24 searched, 0.01s)
         Assertion Failed: two.p:13:43 reservation too big
         also hot at this point (context; these specs have not failed): Reservations in 'Owing'
         Replay: snappea replay PCheckerOutput/tcBoth/bug.schedule two.p
@@ -665,20 +684,18 @@ do this, both only in `snappea check` (`snappea-compat` keeps upstream's output)
   The FAIL line then counts the schedules to the first bug and, after `searched`, all
   schedules explored.
 
-How long the search goes on after the first bug: for as long as finding the first bug
-took, at least one second, and never past the test case's time limit (`--timeout`, or
-its share of the 10-second budget, which still stops early once coverage stops
-growing). It stops at once when `--max-bugs` failures are found or the search is
-complete. A test case that found a bug fails even when the search for more runs out of
-time. So more failures may exist than are reported: a test case reports fewer than
-`--max-bugs` failures when the time ran out first, not because there are no others.
+How long the search goes on after the first bug: for as much work as finding the first
+bug took, at least 1 unit (see [`--effort`](#effort-and-repeatable-results)), and never past the test case's
+effort limit. It stops at once when `--max-bugs` failures are found or the search is
+complete. So more failures may exist than are reported: a test case reports fewer than
+`--max-bugs` failures when the search ended first, not because there are no others.
 Separate the specs into their own test cases, or fix the reported failures and check
 again, to be sure.
 
 `--max-bugs 1` stops each test case at its first bug, as earlier versions did; the hot
 specs are still listed. Expected-bug tests (`// snappea: expect-bug`, also with
 `--expect-bug-seeds`) always stop at their first bug: the test passes or fails on that
-bug, and searching on would only spend time the other test cases share. Mutation
+bug. Mutation
 testing also stops each mutant's run at its first failure.
 
 In JSON, `bug` describes the first failure as before, and adds `bug.also_hot`: the other
@@ -914,8 +931,7 @@ per eligible function mutation. Each worker runs the original model first, then 
 the changed function and resumes from a checkpoint taken before that function was
 entered. A seed that failed on the original model is discarded. A seed that never
 reached the function needs no mutant run. These checkpoints live in memory for the
-first pass. JSON reports its elapsed time as `first_pass_seconds`, executed mutant schedules
-as `first_pass_schedules`, and
+first pass. JSON reports the mutant schedules run as `first_pass_schedules`, and
 mutants caught in this pass as `first_pass_detections`.
 
 Survivors proceed to adaptive search with their usual schedule budgets. Queue-policy
@@ -936,10 +952,10 @@ Each test case gets the whole budget, so a large test case does not starve a sma
 that would detect the mutant. When a turn's exhaustive search closed a cycle while a
 liveness monitor was hot without settling whether a fair cycle can repeat forever, the
 mutant's later turns on that test case run fair schedules, which check hot monitors'
-temperature, so a mutant that loops without progress is found in a short turn. JSON gives it as `schedules_per_mutant`. `snappea check
-mutation` then keeps giving undetected mutants turns, up to 1000 schedules per test
-case, until its time limit: a deeper search for a CI gate, where `snappea check` stops
-at the budget. When every undetected mutant's search was incomplete, JSON has
+temperature, so a mutant that loops without progress is found in a short turn. JSON gives it as `schedules_per_mutant`. Undetected
+mutants then get more turns, up to 5,000 schedules per test case at `--effort medium` and
+50,000 at `high`, within a tenth of the effort for all mutants: some are detected only in
+a rare order of events. When every undetected mutant's search was incomplete, JSON has
 `deeper_search_may_detect: true`.
 
 Removing a whole `if`, `while`, `foreach` or body is a *coarse* mutant: the other
@@ -951,10 +967,10 @@ undetected mutants inside it are listed with it: the console shows
 `removed the whole body (3 statements) (and more undetected inside it:)` with each
 one on its own line under it, and JSON lists them under the coarse mutant's
 `undetected_inside`, each with its `file` and `line`. A mutant that only re-assigns the
-value already there fails the check only with `--strict`. Given the time, every mutant
-gets its full budget; when the time limit stops the run, what it cut first is the
-confirmation of mutants inside a gap already found. The
-seed is fixed, so a mutant gets the same verdict on every run and machine. A mutant can survive
+value already there fails the check only with `--strict`. Given the effort, every mutant
+gets its full budget; when the effort limit stops the run, what it cut first is the
+confirmation of mutants inside a gap already found. A
+mutant gets the same verdict on every run and machine. A mutant can survive
 because no test case reached the failing schedule within its schedules;
 `search_complete: true` in JSON means every one of its test cases explored all of its
 schedules, so no test case can detect it as written. Some mutants cannot be detected by
@@ -979,7 +995,7 @@ error[undetected-mutant]: tree.p:27: Reader.Reading, on ePage: the test cases st
 
 The evidence is sampled schedules, not proof. A survivor that stops nothing, or
 nothing another survivor stops, is listed on its own. Grouping is skipped when the
-time limit was reached, since under-searched mutants are not survivors.
+effort limit was reached, since under-searched mutants are not survivors.
 
 Forcing an `if` into an empty branch and removing that `if` produce the same mutant
 program. Both source changes remain visible. When both request the same search, the
@@ -1100,11 +1116,10 @@ case detects it, in milliseconds rather than the seconds or minutes each of its
 schedules would take as the machines or events pile up.
 
 `snappea check mutation [SOURCE...] [TEST...]` runs mutation testing alone: it runs
-the test cases, then the mutants, and reports neither coverage nor scenarios. It has a
-5 minute time limit by default and exits with 1 when a mutant goes undetected, when a
+the test cases, then the mutants, and reports neither coverage nor scenarios. It exits with 1 when a mutant goes undetected, when a
 mutant was not tested, or when a test case fails, so CI can require every mutant to be
 detected or suppressed. It prints `Every mutant was detected` only when every mutant
-was tested. A mutant is not tested when the time limit came before its first turn or
+was tested. A mutant is not tested when the effort limit came before its first turn or
 stopped it short of its budget, when the checker could not run it, or when it is in
 code no passing test case ran:
 
@@ -1119,14 +1134,14 @@ Add a test case that runs that code, or mark code that need not run with
 reports untested and undetected mutants without failing. A test case named `lint` or
 `mutation` is selected with a glob (`snappea check 'mutation*'`).
 
-In `snappea check`, mutation testing stops at its time limit, 30 seconds by default
-(`--mutation-timeout 2m` changes it, `--no-mutation` skips it). Because the schedules
-go round robin, a run the time limit stops has given every mutant about the same share:
+Mutation testing stops at the limit of the [`--effort`](#effort-and-repeatable-results) level
+(`--no-mutation` skips it). Because the schedules
+go round robin, a run the limit stops has given every mutant about the same share:
 on a large model, each may get only its first turns. A mutant no test case has detected
-yet, but that the time limit stopped before its budget on a test case whose search was
+yet, but that the limit stopped before its budget on a test case whose search was
 incomplete, has no verdict: it is listed under `Not fully tested` with its schedules
 (`(only 10 schedules)`) and in JSON under `mutation.under_searched`, not as undetected.
-The fix is a higher `--mutation-timeout`, not an assertion. When the time limit stops
+The fix is a higher `--effort`, not an assertion. When the limit stops
 the first turns, the budget is still the one the run would have used (JSON
 `schedules_per_mutant`). In `snappea check`, code no passing test case ran is a coverage
 gap, so its mutants are listed but change nothing. A mutant the checker cannot run

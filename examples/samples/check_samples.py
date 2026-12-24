@@ -42,8 +42,7 @@ def run(cmd: list[str], cwd: Path) -> tuple[int, dict]:
     return proc.returncode, data
 
 
-def check_project(snappea: str, project: Path, timeout: str, mutation_timeout: str,
-                  workers: str | None = None) -> list[str]:
+def check_project(snappea: str, project: Path, effort: str, workers: str | None = None) -> list[str]:
     """Delegate intent, coverage and mutation semantics to the native checker."""
     cwd = project.parent
     rel = project.relative_to(HERE)
@@ -58,10 +57,10 @@ def check_project(snappea: str, project: Path, timeout: str, mutation_timeout: s
     output = cwd / "PCheckerOutput" / "samples"
     commands = [
         ("check", [snappea, "--json", "check", project.name, "--no-mutation",
-                   *seeds, "--timeout", timeout,
+                   *seeds, "--effort", effort,
                    "-o", "PCheckerOutput/samples/check", *extra]),
         ("mutation", [snappea, "--json", "check", "mutation", project.name,
-                      "--mutation-timeout", mutation_timeout, "--timeout", timeout,
+                      "--effort", effort,
                       "-o", "PCheckerOutput/samples/mutation", *extra]),
     ]
     for stage, cmd in commands:
@@ -81,7 +80,7 @@ def check_project(snappea: str, project: Path, timeout: str, mutation_timeout: s
             incomplete = [t["name"] for t in data.get("test_cases", [])
                           if t.get("result") != "expected_bug" and not t.get("search_complete")]
             if incomplete:
-                print(f"note  {rel}: search incomplete within {timeout} for "
+                print(f"note  {rel}: not proved at {effort} effort: "
                       f"{', '.join(incomplete)}", flush=True)
             for evidence in data.get("expected_bug_seed_checks", []):
                 status = evidence.get("status")
@@ -101,8 +100,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("samples", nargs="*", help="sample folders, relative to examples/samples")
     ap.add_argument("--snappea", default=str(ROOT / "target" / "debug" / "snappea"))
-    ap.add_argument("--timeout", default="20s", help="per test case and expected-bug seed (default 20s)")
-    ap.add_argument("--mutation-timeout", default="2m")
+    ap.add_argument("--effort", default="medium", help="snappea --effort for each check (default medium)")
     ap.add_argument("--jobs", type=int, default=1, help="samples checked at once")
     ap.add_argument("--workers", help="snappea -j for each check (default: one per core)")
     args = ap.parse_args()
@@ -136,8 +134,7 @@ def main() -> int:
                 print(f"FAIL  {d.relative_to(HERE)}: expected one .pproj, found {len(found)}")
     failures = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        futures = {pool.submit(check_project, args.snappea, p, args.timeout,
-                               args.mutation_timeout, args.workers): p for p in projects}
+        futures = {pool.submit(check_project, args.snappea, p, args.effort, args.workers): p for p in projects}
         for fut in concurrent.futures.as_completed(futures):
             rel = futures[fut].parent.relative_to(HERE)
             problems = fut.result()

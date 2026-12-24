@@ -55,7 +55,7 @@ on three seeds does not prove that all three reached the intended defect.
 
 Use auto search. Prefer a small, focused test for the core race and broader concurrent
 workloads for exploration. Describe a run as exhaustive only when its report says
-`search_complete`; a time budget or a particular seed does not guarantee completion.
+`search_complete`; a high effort or a particular seed does not guarantee completion.
 Keep bounds grounded in the application contract, not in a desire for a green check.
 
 ## Quality bar

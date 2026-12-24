@@ -11,7 +11,7 @@ questions:
 snappea guide example cas-queue --out /tmp
 cd /tmp/cas-queue
 python -m pip install pysnappea pytest  # distribution pysnappea; import snappea
-snappea check Queue.pproj --timeout 30s --deny mutation --json
+snappea check Queue.pproj --deny mutation --json
 python -m pytest -q
 ```
 

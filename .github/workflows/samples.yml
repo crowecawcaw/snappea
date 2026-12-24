@@ -36,7 +36,7 @@ jobs:
       - name: Build this checkout's checker
         run: cargo build -p snappea --bin snappea --locked
       - name: Check every sample in ${{ matrix.group }}
-        run: python3 examples/samples/check_samples.py "${{ matrix.group }}" --timeout 10s --workers 2
+        run: python3 examples/samples/check_samples.py "${{ matrix.group }}"
       - uses: actions/upload-artifact@v7
         if: always()
         with:

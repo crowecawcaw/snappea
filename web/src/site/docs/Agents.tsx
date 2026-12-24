@@ -63,7 +63,7 @@ snappea check mutation`}</Code>
 snappea guide example cas-queue --out /tmp
 cd /tmp/cas-queue
 python -m pip install pysnappea pytest
-snappea check Queue.pproj --timeout 30s --deny mutation --json
+snappea check Queue.pproj --deny mutation --json
 python -m pytest -q
 `}</Code>
       <p>The tests force load/CAS conflicts without matching private storage-key names, retry through new objects
@@ -79,7 +79,7 @@ python -m pytest -q
     <section>
       <h2>Keep the loop running in CI</h2>
       <p>Add <code>snappea check</code> and your ordinary application tests to CI.
-        Start with automatic scheduling, then choose a time budget appropriate to the model.
+        The default effort suits most models, and the result is the same on every machine.
         See <a href={l.githubActions}>GitHub Actions</a> and the <a href={l.cli}>CLI reference</a>.</p>
       <p>Review search completion, model bounds, quality findings and instrumentation alongside a passing status.
         The model and observed events can both omit requirements. Update the design, model and tests together as the feature changes.</p>

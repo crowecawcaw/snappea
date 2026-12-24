@@ -17,7 +17,7 @@ const CHECKS = [
 
 const AGENT_ROWS = [
   { title: "The guide is in the binary", text: <><code>snappea guide</code> teaches the workflow: what to model, where to stop, and how to test the implementation against the specs. There is no skill file to write or keep in sync.</> },
-  { title: "One command runs every check", text: <><code>snappea check</code> lints the model, tries message orderings, and reports coverage and mutation results. It picks the search strategies; the caller sets a time budget. It is one binary with no .NET or Java to install, so it runs in a bare CI image or agent sandbox.</> },
+  { title: "One command runs every check", text: <><code>snappea check</code> lints the model, tries message orderings, and reports coverage and mutation results. It picks the search strategies; the results are the same on every machine. It is one binary with no .NET or Java to install, so it runs in a bare CI image or agent sandbox.</> },
   { title: "JSON results, and errors that name the fix", text: <><code>snappea check --json</code> prints structured results. Every error says what went wrong, where, and what to try next.</> },
   { title: "A model with untested behavior fails the check", text: <>Lint findings, coverage gaps and undetected mutants fail the check, so an agent cannot stop at a model that passes without testing anything.</> },
 ];

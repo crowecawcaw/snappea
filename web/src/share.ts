@@ -2,7 +2,7 @@
 // project. An unedited demo is just `?demo=<id>&file=<path>`; edited or imported files
 // go in the hash as deflated, base64url-encoded JSON (`#s=...`).
 import { deflateSync, inflateSync, strFromU8, strToU8 } from "fflate";
-import type { Files } from "./protocol";
+import { EFFORTS, type Effort, type Files } from "./protocol";
 
 export interface Shared {
   /** The demo the files came from, if any (keeps its title and blurb). */
@@ -10,7 +10,7 @@ export interface Shared {
   files: Files;
   open: string;
   testCase?: string;
-  timeout?: number;
+  effort?: Effort;
   extraArgs?: string;
   /** "Strict checks": fail on lint findings and coverage gaps. Absent means off. */
   strict?: boolean;
@@ -48,8 +48,7 @@ export function decodeShared(encoded: string): Shared {
     files,
     open: typeof s.open === "string" ? s.open : "",
     testCase: typeof s.testCase === "string" ? s.testCase : undefined,
-    timeout: typeof s.timeout === "number" && Number.isFinite(s.timeout)
-      ? Math.min(3600, Math.max(1, Math.trunc(s.timeout))) : undefined,
+    effort: EFFORTS.find((e) => e === s.effort),
     extraArgs: typeof s.extraArgs === "string" ? s.extraArgs : undefined,
     strict: s.strict === true ? true : undefined,
   };

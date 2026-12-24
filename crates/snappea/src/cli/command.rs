@@ -39,8 +39,8 @@ macro_rules! exit_status {
     () => {
         "\
 Exit status: 0 nothing failed; 1 a bug, a required coverage gap, an undetected
-mutant or, with --strict or --deny mutation, an untested one; 2 an error, or
-blocking lint findings with no bug.
+mutant (with --strict or --deny mutation, also an untested one), or a check stopped by
+its time or memory limit; 2 an error, or blocking lint findings with no bug.
 "
     };
 }
@@ -246,8 +246,8 @@ Example:
 
 Options:
       --effort <LEVEL>      low, medium (default) or high, as for `snappea check`.
-                            high also gives undetected mutants more schedules than
-                            those detected needed.
+                            From medium on, undetected mutants get more schedules
+                            than those detected needed.
       --timeout <DURATION>  Safety limit on the whole command (default: none)
   -j, --workers <N>         Worker limit (default: one per CPU core)
       --seed <N|random>     Explore other schedules (default: 1)

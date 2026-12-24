@@ -101,8 +101,12 @@ pub struct EffortLimits {
     pub test: SearchLimits,
     /// Most mutation testing costs, all mutants together.
     pub mutation_cost: u64,
-    /// Undetected mutants get more schedules than those detected needed.
-    pub deepen_mutants: bool,
+    /// Most schedules an undetected mutant gets on each test case, if they are more than
+    /// the detected mutants needed. A mutant a test case detects only in a rare order
+    /// needs them, or it would be reported as a missing check.
+    pub mutant_schedules: usize,
+    /// Most those further schedules cost, all mutants together.
+    pub deepen_cost: u64,
 }
 
 impl Effort {
@@ -130,10 +134,10 @@ impl Effort {
     }
 
     pub fn limits(self) -> EffortLimits {
-        let (floor, factor, test, mutation) = match self {
-            Effort::Low => (200, 2, 3, 20),
-            Effort::Medium => (500, 3, 15, 120),
-            Effort::High => (2_000, 5, 150, 1_200),
+        let (floor, factor, test, mutation, mutant_schedules) = match self {
+            Effort::Low => (200, 2, 3, 20, 0),
+            Effort::Medium => (500, 3, 15, 120, 5_000),
+            Effort::High => (2_000, 5, 150, 1_200, 50_000),
         };
         EffortLimits {
             test: SearchLimits {
@@ -143,7 +147,8 @@ impl Effort {
                 more_bugs_cost: SECOND,
             },
             mutation_cost: mutation * SECOND,
-            deepen_mutants: self == Effort::High,
+            mutant_schedules,
+            deepen_cost: mutation * SECOND / 10,
         }
     }
 }

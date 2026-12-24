@@ -45,10 +45,10 @@ let outcome = check::testing_process(&mut host, &loaded, &cfg)?;
 println!("{} bug(s) in {} schedules", outcome.bugs, outcome.schedules);
 ```
 
-`Checker::check` runs on the calling thread. To use several threads, create a
-`snappea::checker::engine::WorkerPool`, run `Checker::explore` for each worker on its own
-thread (each with its own `Checker` of the shared program) and merge the results with
-`Checker::finish`; `run_workers` in `crates/snappea/src/driver/check.rs` does this.
+`Checker::check` runs one search on the calling thread. `Checker::search` runs the search
+of `snappea check`: in parts, on as many threads as it is given, with a result that does
+not depend on their number. `CheckerOptions::search` limits either by counted work;
+`snappea::checker::effort::Effort` has the limits of each `--effort` level.
 
 To follow a long check, set `CheckConfig::progress` and implement `Host::progress`: the
 driver (`snappea::driver::check::testing_process`) sends a

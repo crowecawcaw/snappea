@@ -31,9 +31,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 TUTORIAL = ROOT / "tests" / "upstream" / "Tutorial"
 
 # (project, test cases, extra options): search, lint and mutation testing over models of
-# different shapes. Each check runs for its timeout, so the total is about 30 seconds.
+# different shapes. The effort is fixed, so every build trains on the same work.
 TRAINING = [
-    ("1_ClientServer", ["tcMultipleClients"], ["--mutation-timeout", "5s"]),
+    ("1_ClientServer", ["tcMultipleClients"], []),
     ("2_TwoPhaseCommit", ["tcMultipleClientsWithFailure"], ["--no-mutation"]),
     ("3_EspressoMachine", ["tcCrazyUserUsingCoffeeMachine"], ["--no-mutation"]),
     ("4_FailureDetector", ["tcTest_FailureDetector"], ["--no-mutation"]),
@@ -76,7 +76,7 @@ def train(binary, profile):
         models = pathlib.Path(tmp) / "Tutorial"
         shutil.copytree(TUTORIAL, models)
         for project, tests, extra in TRAINING:
-            cmd = [str(binary), "--format", "text", "check", *tests, "--timeout", "2s", "--warn", "all", "--seed", "1", *extra]
+            cmd = [str(binary), "--format", "text", "check", *tests, "--effort", "low", "--warn", "all", "--seed", "1", *extra]
             print(f"$ (cd {project} && {' '.join(cmd[1:])})", flush=True)
             r = subprocess.run(cmd, cwd=models / project, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
             # 0: no bugs; 1: a bug found, which is fine for training

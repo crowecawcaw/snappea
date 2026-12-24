@@ -194,9 +194,6 @@ pub struct Report {
     pub stopped_by: Option<StoppedBy>,
     /// Schedules each undetected mutant could get on each test case (see [`budget`]).
     pub budget: usize,
-    /// Undetected mutants got up to [`SCHEDULES`] on each test case, not only the learned
-    /// budget (see [`EffortLimits::deepen_mutants`](crate::checker::effort::EffortLimits::deepen_mutants)).
-    pub deepened: bool,
     pub reused_turns: usize,
     pub first_pass_schedules: usize,
     pub first_pass_detections: usize,
@@ -280,7 +277,7 @@ impl Report {
     }
 
     /// Every undetected mutant ran, changed a value, and had an incomplete search, so a
-    /// deeper search than the quick check's may still detect it (see [`Report::deepened`]).
+    /// deeper search may still detect it.
     fn deeper_search_may_detect(&self) -> bool {
         let mut any = false;
         let all = self.mutants.iter().zip(&self.verdicts).all(|(m, v)| match v {
@@ -291,7 +288,7 @@ impl Report {
             }
             _ => true,
         });
-        any && all && !self.deepened
+        any && all
     }
 
     /// The mutants no test case detected, by file and line.
@@ -958,7 +955,8 @@ pub fn run(
     let threads = threads.map(|(t, n)| (t, n.min(pending))).filter(|(_, n)| *n > 1);
     // first one turn on each covering test case; then more turns up to a budget learned
     // from how many schedules the detected mutants needed, first for the mutants not
-    // waiting for a coarse one, then for all; then (`deepen_mutants`) up to the most
+    // waiting for a coarse one, then for all; then up to the effort's
+    // `mutant_schedules`
     let mut standard = 0;
     let can_screen = job.screen && screen_tests.contains(&true);
     #[derive(Clone, Copy, PartialEq)]
@@ -971,8 +969,11 @@ pub fn run(
     }
     use SearchPhase::*;
     for phase in [Screen, FirstTurns, LearnedBudget, ReleaseChildren, Deepen] {
-        if phase == Deepen && !limits.deepen_mutants {
-            break;
+        if phase == Deepen {
+            if limits.mutant_schedules <= standard {
+                break;
+            }
+            ledger.max_cost = ledger.max_cost.min(ledger.cost + limits.deepen_cost);
         }
         job.screen = phase == Screen;
         if job.screen && !can_screen {
@@ -986,7 +987,7 @@ pub fn run(
         if phase == LearnedBudget {
             standard = learned_budget(&ledger.states, &mutants);
         }
-        let max_schedules = if phase == Deepen { SCHEDULES } else { standard };
+        let max_schedules = if phase == Deepen { limits.mutant_schedules } else { standard };
         let stopped = job.run(host, threads, deadline, max_schedules, &order, &mut ledger, &mut progress);
         if job.screen {
             first_pass_detections = ledger.detected;
@@ -1027,7 +1028,6 @@ pub fn run(
         seconds: host.now() - start,
         stopped_by,
         budget: standard,
-        deepened: limits.deepen_mutants,
         reused_turns,
         first_pass_schedules: screened_schedules,
         first_pass_detections,

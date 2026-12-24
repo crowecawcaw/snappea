@@ -56,6 +56,11 @@ cargo build --profile wasm --target wasm32-unknown-unknown -p snappea-wasm
 node crates/snappea-wasm/js/smoke.mjs target/wasm32-unknown-unknown/wasm/snappea_wasm.wasm
 ```
 
+`crates/snappea-wasm/js/same-result.mjs` checks that the native binary and the 32-bit module
+give the same result for a model, on one worker and on several; CI runs it. Code that decides
+what a search does must not read a clock, depend on thread timing, `usize` width or the
+iteration order of a hash map, or call the platform's math library (use `libm`).
+
 `crates/snappea-wasm/js/snappea.mjs` exposes `run(args, files)` over an in-memory file system.
 The module is about 1 MB (320 KB gzipped). The playground in `web/` is built on it; see
 [web/README.md](../web/README.md).
