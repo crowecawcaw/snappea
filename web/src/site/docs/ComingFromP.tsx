@@ -97,7 +97,7 @@ $ p check -r PCheckerOutput/BugFinding/MyProject_0_0.schedule
         </p>
         <Code lang="shell">{`
 $ snappea check tcMyTest                    # one test case
-$ snappea check 'tcMy*' --timeout 5m           # a glob, five minutes each
+$ snappea check 'tcMy*' --effort high          # a glob, searched further
 $ snappea replay PCheckerOutput/tcMyTest/bug.schedule
 $ snappea observe --spec BankBalanceCorrect logs/
 `}</Code>
@@ -166,15 +166,15 @@ $ snappea observe --spec BankBalanceCorrect logs/
           <div>
             <dt>Parallel workers</dt>
             <dd>
-              The schedules are split across one worker per CPU core (<code>-j N</code> sets a limit). A bug's{" "}
-              <code>.schedule</code> file replays as usual, whichever worker found it.
+              The schedules are split across one worker per CPU core (<code>-j N</code> sets a limit). The number of
+              workers changes the time a check takes, not its result.
             </dd>
           </div>
           <div>
             <dt>Exhaustive search</dt>
             <dd>
               Exhaustive exploration runs automatically alongside sampled search, skipping states it has already
-              seen. Completed exhaustive searches end early; searches that reach the timeout remain incomplete.
+              seen. Completed exhaustive searches end early; searches that reach the effort limit remain incomplete.
             </dd>
           </div>
           <div>

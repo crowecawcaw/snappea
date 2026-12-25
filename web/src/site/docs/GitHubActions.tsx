@@ -51,7 +51,7 @@ jobs:
         run: curl -fsSL ${INSTALL_SH} | sh -s -- --version 0.3.1
 
       - name: Check the model
-        run: snappea check --timeout 2m
+        run: snappea check
 
       - uses: actions/upload-artifact@v7
         if: failure()
@@ -88,14 +88,16 @@ jobs:
       <section>
         <h2 id="budget">How long to explore</h2>
         <p>
-          Search strategies are selected automatically. Without <code>--timeout</code>, the test cases share a short
-          budget meant for the edit loop; in CI, give each test case its own limit, such as{" "}
-          <code>--timeout 2m</code>. A test case whose search finishes is proved and stops early. Read each passing
-          test case's verdict: one still finding new behavior needs more time or a smaller test.
+          Search strategies are selected automatically, and the default effort is meant for CI. The same sources give
+          the same result on every runner, so a failed job repeats locally with the same command. Read each passing
+          test case's verdict: one that is <code>not settled</code> passes, but needs more effort or a smaller test.
         </p>
         <p>
-          The checker uses every CPU core by default. A slower nightly job with a larger budget (
-          <code>on: schedule</code>) is a good complement to a quick check on each pull request.
+          The checker uses every CPU core by default. A nightly job (
+          <code>on: schedule</code>) with <code>--effort high --seed random</code> complements the check on each pull
+          request: it searches further, over other schedules each night, and prints the seed that repeats it. To stop a
+          job that runs too long, use the job's <code>timeout-minutes</code> or <code>--timeout</code>, which fails the
+          check as unfinished.
         </p>
       </section>
 
@@ -145,7 +147,7 @@ jobs:
       - uses: actions/checkout@v7
       - run: curl -fsSL ${INSTALL_SH} | sh -s -- --version 0.3.1
       - working-directory: model
-        run: snappea check "\${{ matrix.test }}" --timeout 5m
+        run: snappea check "\${{ matrix.test }}" --effort high
 `}</Code>
       </section>
 

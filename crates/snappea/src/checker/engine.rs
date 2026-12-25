@@ -4,7 +4,6 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::sema::{Program, TestCase};
@@ -25,8 +24,10 @@ pub struct CheckerOptions {
     /// Seed of the random value generator (`--seed`). Must be given: the checker has no
     /// source of entropy.
     pub seed: u32,
-    /// Number of schedules to explore (`--schedules`); 0 = unbounded.
+    /// Number of schedules to explore; 0 = unbounded.
     pub iterations: usize,
+    /// When the search has done enough, besides `iterations`: none by default.
+    pub search: super::effort::SearchLimits,
     pub steps: crate::checker::runtime::StepBounds,
     /// `None` = the upstream default, half of the fair step bound.
     pub liveness_temperature_threshold: Option<usize>,
@@ -121,6 +122,7 @@ impl Default for CheckerOptions {
             strategy: StrategyKind::Random,
             seed: 0,
             iterations: 1,
+            search: Default::default(),
             steps: Default::default(),
             liveness_temperature_threshold: None,
             fail_on_max_steps: false,
@@ -242,15 +244,23 @@ impl TestReport {
         self.bug_hot_specs.push(hot);
     }
 
-    /// Keeps only the first `n` bugs.
-    fn truncate_bugs(&mut self, n: usize) {
-        self.num_bugs = self.num_bugs.min(n);
-        self.bug_reports.truncate(n);
-        self.bug_identities.truncate(n);
-        self.bug_hot_specs.truncate(n);
+    /// Schedules explored.
+    pub fn explored(&self) -> usize {
+        self.explored_fair_schedules + self.explored_unfair_schedules
     }
 
-    /// Adds the statistics of another worker's schedules.
+    /// Replaces the bugs with `bugs`.
+    fn set_bugs<'b>(&mut self, bugs: impl Iterator<Item = &'b BugSchedule>) {
+        self.num_bugs = 0;
+        self.bug_reports.clear();
+        self.bug_identities.clear();
+        self.bug_hot_specs.clear();
+        for b in bugs {
+            self.push_bug(b.bug.clone().unwrap_or_default(), b.identity.clone(), b.hot_specs.clone());
+        }
+    }
+
+    /// Adds the statistics of another search's schedules.
     pub fn merge(&mut self, other: TestReport) {
         self.num_bugs += other.num_bugs;
         self.bug_reports.extend(other.bug_reports);
@@ -459,26 +469,21 @@ pub trait Output {
     fn line(&mut self, s: &str);
     /// A bug report (`ErrorReporter.WriteErrorLine`).
     fn error(&mut self, s: &str);
-    /// A completed exploration schedule (one-based across workers), including its bug.
+    /// A completed schedule of a search on the calling thread (one-based), including its bug.
+    /// [`Checker::search`](super::rounds) calls it only until it splits the search.
     /// Replays used to render traces do not emit this callback.
     fn schedule_finished(&mut self, _schedule: usize, _bug: Option<&str>) {}
     /// Whether the schedule just finished stopped at the step bound rather than ending,
     /// and its steps. Mutation testing uses it to spot a change that keeps every schedule
     /// running.
     fn schedule_bounded(&mut self, _hit: bool, _steps: usize) {}
-    /// Schedule `schedule` (numbered as for [`Output::schedule_finished`]) reached
-    /// coverage no earlier schedule of the run did, in any worker or search phase (see
-    /// `WorkerPool::adds_behavior`). `snappea check` uses it to stop a
-    /// test case whose coverage stopped growing.
-    fn schedule_novel(&mut self, _schedule: usize) {}
     /// Polled before every schedule; returning true stops exploration (timeouts).
     fn cancelled(&mut self) -> bool {
         false
     }
-    /// After every schedule: whether an exhaustive search is still under way (see
-    /// [`crate::checker::strategy::Strategy::exhausting`]). `snappea check` keeps such a search going when coverage
-    /// stops growing, since finishing it proves more than sampling would find.
-    fn exhausting(&mut self, _running: bool) {}
+    /// The run explored `schedules` schedules so far, with `bugs` counted; called every few
+    /// milliseconds.
+    fn progress(&mut self, _schedules: usize, _bugs: usize) {}
 }
 
 impl Output for Vec<String> {
@@ -491,7 +496,7 @@ impl Output for Vec<String> {
 }
 
 /// The first buggy schedule, kept for the logged replay.
-struct BugSchedule {
+pub(crate) struct BugSchedule {
     trace: ScheduleTrace,
     bound_hit_at: Option<usize>,
     strategy_description: Option<String>,
@@ -504,7 +509,7 @@ struct BugSchedule {
 }
 
 impl BugSchedule {
-    fn signature(&self) -> String {
+    pub(crate) fn signature(&self) -> String {
         failure_signature(self.bug.as_deref().unwrap_or_default(), self.identity.as_ref())
     }
 }
@@ -544,6 +549,22 @@ pub struct ScheduleSample {
     pub trace: String,
 }
 
+/// Why a search ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Ended {
+    /// It ran the schedules asked for, or there was nothing left to explore.
+    #[default]
+    Finished,
+    /// New behavior stopped turning up (see [`SearchLimits::settled`](super::effort::SearchLimits::settled)).
+    Settled,
+    /// It cost as much as it may (see [`SearchLimits::max_cost`](super::effort::SearchLimits::max_cost)).
+    CostLimit,
+    /// It found the failures it looked for, or searched long enough for more.
+    Bugs,
+    /// [`Output::cancelled`] stopped it.
+    Cancelled,
+}
+
 /// What a checking run produced.
 #[derive(Debug, Clone, Default)]
 pub struct CheckResult {
@@ -572,8 +593,14 @@ pub struct CheckResult {
     pub scheduler_stats: Vec<super::strategy::SchedulerStats>,
     /// Set when a replay could not follow its trace.
     pub replay_error: Option<String>,
-    /// Exploration was stopped by [`Output::cancelled`].
+    /// Exploration was stopped by [`Output::cancelled`]. The result then depends on when.
     pub cancelled: bool,
+    /// Why the search ended.
+    pub ended: Ended,
+    /// The last schedule that reached new coverage (0: none did).
+    pub last_novel: usize,
+    /// What the search cost (see [`super::effort::SECOND`]).
+    pub cost: u64,
     /// The `.trace.json` contents of the first buggy schedule (see `json_trace`).
     pub json_trace: Option<String>,
     /// The `.trace.xml` contents of the first buggy schedule (see `xml_trace`).
@@ -677,169 +704,610 @@ fn should_print(schedule: usize) -> bool {
     schedule.is_multiple_of(10usize.pow(digits as u32))
 }
 
-/// Workers exploring one test case together, each on its own thread with its own
-/// [`Checker`]: their shared state. A worker runs [`Checker::explore`] with its share of the
-/// schedules and its own seed ([`WorkerPool::worker_options`]); [`Checker::finish`] merges
-/// what the workers explored. The first bug found stops every worker before its next
-/// schedule (unless `--explore` is given).
-///
-/// Worker 0 keeps the run's seed, so a pool of one worker explores exactly what
-/// [`Checker::check`] does.
-#[derive(Debug)]
-pub struct WorkerPool {
-    count: usize,
-    /// A worker found the bug that ends the run.
-    stop: AtomicBool,
-    /// The worker whose bug is reported (`usize::MAX` = none yet).
-    winner: AtomicUsize,
-    /// Schedules started by all workers (numbers the progress lines).
-    started: AtomicUsize,
-    /// Buggy schedules found by all workers (numbers the `--explore` bug lines).
-    bugs: AtomicUsize,
-    /// Workers whose part of a split exhaustive search is complete.
-    exhausted: AtomicUsize,
-    /// What the workers of a split exhaustive search share.
-    shared: std::sync::Arc<crate::checker::exhaustive::Shared>,
-    /// With [`CheckerOptions::max_bugs`] > 1: the signatures of the failures found so far.
-    signatures: std::sync::Mutex<Vec<String>>,
-    /// The coverage features any schedule of any worker reached (see
-    /// [`WorkerPool::adds_behavior`]).
-    seen: std::sync::Mutex<crate::checker::coverage::CoverageInfo>,
-}
-
-impl WorkerPool {
-    pub fn new(count: usize) -> WorkerPool {
-        WorkerPool {
-            count: count.max(1),
-            stop: AtomicBool::new(false),
-            winner: AtomicUsize::new(usize::MAX),
-            started: AtomicUsize::new(0),
-            bugs: AtomicUsize::new(0),
-            exhausted: AtomicUsize::new(0),
-            shared: Default::default(),
-            signatures: Default::default(),
-            seen: Default::default(),
-        }
-    }
-
-    /// Whether `coverage` holds a feature no earlier schedule of the run reached, in any
-    /// worker or search phase; records its features. Each worker, and each phase of auto
-    /// mode, keeps its own coverage to steer its search, so a schedule that is new there
-    /// may repeat what another already reached. Called only for such a schedule, which
-    /// is rare: the cost is that of walking one coverage record.
-    fn adds_behavior(&self, coverage: &Coverage) -> bool {
-        coverage.add_features_to(&mut self.seen.lock().unwrap_or_else(|e| e.into_inner()))
-    }
-
-    pub fn count(&self) -> usize {
-        self.count
-    }
-
-    /// Schedules the workers have started so far.
-    pub fn started(&self) -> usize {
-        self.started.load(Ordering::Relaxed)
-    }
-
-    /// Bugs the workers have found so far; counted only with `full_exploration`, since
-    /// otherwise the first bug ends the run.
-    pub fn bugs(&self) -> usize {
-        self.bugs.load(Ordering::Relaxed)
-    }
-
-    /// How many workers a run with `opts` can use when `requested` are asked for: one for
-    /// strategies that learn across schedules (feedback, rl), `dfs`/`random-dfs`, replays
-    /// and verbose runs (which stream every schedule's log); otherwise at most one per
-    /// schedule. Auto mode's workers split its exhaustive phase.
-    pub fn workers_for(opts: &CheckerOptions, requested: usize) -> usize {
-        if !opts.strategy.explores_independently() || opts.replay.is_some() || opts.verbose || opts.log_every_schedule {
-            return 1;
-        }
-        match opts.iterations {
-            0 => requested.max(1),
-            n => requested.clamp(1, n),
-        }
-    }
-
-    /// The options of worker `index`: its share of the schedules (0 = unbounded, as for
-    /// the run) and its seed. Worker 0 keeps the seed; worker `w` uses `seed + 673 * w`,
-    /// as upstream's `TestingProcess` derives a seed from its process id.
-    pub fn worker_options(&self, index: usize, opts: &CheckerOptions) -> CheckerOptions {
-        let n = self.count;
-        let iterations = match opts.iterations {
-            0 => 0,
-            s => s / n + usize::from(index < s % n),
-        };
-        let seed = opts.seed.wrapping_add(673u32.wrapping_mul(index as u32));
-        CheckerOptions { seed, iterations, ..opts.clone() }
-    }
-
-    /// Records that a worker completed its part of the exhaustive search; when every
-    /// worker has, the whole search is complete and the run ends.
-    fn exhausted(&self) {
-        if self.exhausted.fetch_add(1, Ordering::AcqRel) + 1 == self.count {
-            self.stop.store(true, Ordering::Relaxed);
-        }
-    }
-
-    /// Whether another worker found the bug that ends the run.
-    fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
-    }
-
-    /// Whether some worker found a bug.
-    pub fn found_bug(&self) -> bool {
-        self.winner.load(Ordering::Acquire) != usize::MAX
-    }
-
-    /// With [`CheckerOptions::max_bugs`] > 1: records that worker `index` found a failure
-    /// with `signature`. Returns its number among the distinct failures (0 for the first,
-    /// the one reported in full), or `None` for a repeat or once `max_bugs` were found.
-    /// Finding the last one stops every worker.
-    fn admit(&self, index: usize, signature: String, max_bugs: usize) -> Option<usize> {
-        let mut seen = self.signatures.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.len() >= max_bugs || seen.contains(&signature) {
-            return None;
-        }
-        seen.push(signature);
-        if seen.len() == 1 {
-            let _ = self.winner.compare_exchange(usize::MAX, index, Ordering::AcqRel, Ordering::Acquire);
-        }
-        if seen.len() >= max_bugs {
-            self.stop.store(true, Ordering::Relaxed);
-        }
-        Some(seen.len() - 1)
-    }
-
-    /// Records that worker `index` found a bug; true if it is the one reported.
-    fn claim(&self, index: usize, full_exploration: bool) -> bool {
-        if !full_exploration {
-            self.stop.store(true, Ordering::Relaxed);
-        }
-        self.winner.compare_exchange(usize::MAX, index, Ordering::AcqRel, Ordering::Acquire).is_ok()
-    }
-}
-
-/// What one worker explored ([`Checker::explore`]).
-pub struct Exploration {
-    result: CheckResult,
-    first_bug: Option<BugSchedule>,
-    /// Further distinct failures, with their numbers (see [`WorkerPool::admit`]).
-    more_bugs: Vec<(usize, BugSchedule)>,
+/// What one search explored ([`Explorer`]).
+pub(crate) struct Exploration {
+    pub(crate) result: CheckResult,
+    /// The distinct failures found, with the number of the schedule of each.
+    pub(crate) bugs: Vec<(usize, BugSchedule)>,
     samples: Vec<(usize, String, usize, BugSchedule)>,
-    /// This worker's bug is the one reported.
-    won: bool,
     time: Option<crate::checker::time::TimeOptions>,
-    /// This worker's record of the state graph, for the fair-cycle analysis.
+    /// The search's record of the state graph, for the fair-cycle analysis.
     live_graph: Option<crate::checker::fairness::LiveGraph>,
+    /// A split search started over from what this one left unfinished: its statistics
+    /// count, but it is no part of the exhaustive search.
+    pub(crate) superseded: bool,
 }
 
-/// What every schedule of a test case needs, resolved once per worker.
+/// What every schedule of a test case needs, resolved once per search.
 struct Prepared<'p> {
     module: &'p crate::sema::ModuleInfo,
     main: crate::sema::MachineId,
     assignment: Option<&'p crate::sema::ParamAssignment>,
     time: Option<crate::checker::time::TimeOptions>,
     config: Config,
+}
+
+/// One search of a test case, run a piece at a time ([`Explorer::run`]). It depends only on
+/// its options and, for a part of a split search, on what the parts shared before the piece
+/// ([`Explorer::share`]): not on time, or on what else runs.
+pub(crate) struct Explorer<'a, 'p> {
+    checker: &'a Checker<'p>,
+    tc: &'a TestCase,
+    opts: CheckerOptions,
+    main: crate::sema::MachineId,
+    module: &'p crate::sema::ModuleInfo,
+    assignment: Option<&'p crate::sema::ParamAssignment>,
+    time: Option<crate::checker::time::TimeOptions>,
+    config: Config,
+    strategy: Box<dyn Strategy>,
+    code: &'a Code,
+    guidance_probes: Option<Rc<crate::checker::coverage::ProbeSet>>,
+    coverage_tables: Option<Rc<crate::checker::coverage::CoverageTables>>,
+    guided: bool,
+    is_replay: bool,
+    searchable: bool,
+    has_hot: bool,
+    checkpoint: bool,
+    /// Sample its first schedules for [`CheckerOptions::inspection_trace`].
+    samples_wanted: bool,
+    result: CheckResult,
+    bugs: Vec<(usize, BugSchedule)>,
+    samples: Vec<(usize, String, usize, BugSchedule)>,
+    /// `Task.Id`s are handed out in order: one for the engine, then per schedule one for
+    /// the test task and one per machine event handler run.
+    tasks_used: u64,
+    verbose_json: Option<Vec<crate::checker::jsonlog::Json>>,
+    depth_bound_hits: usize,
+    coverage_epoch: u64,
+    phase_coverage: std::collections::BTreeMap<u64, crate::checker::coverage::CoverageInfo>,
+    driver_facts: Option<crate::checker::driver_facts::DriverFacts>,
+    branching: Option<crate::checker::branching::Branching>,
+    /// Memory each schedule leaves for the next (see `Buffers`).
+    buffers: crate::checker::runtime::Buffers,
+    prefixes: Vec<crate::checker::runtime::Prefix>,
+    /// The coverage features any schedule of this search reached.
+    seen: crate::checker::coverage::CoverageInfo,
+    /// The schedules that added to `seen` since [`Explorer::take_round`], with what they reached.
+    novel: Vec<(usize, crate::checker::coverage::CoverageInfo)>,
+    schedules: usize,
+    cost: u64,
+    /// The search has nothing left to do.
+    done: bool,
+}
+
+/// What part of a run an [`Explorer`] does.
+pub(crate) struct Role {
+    /// The part of an exhaustive search it does, if several share it.
+    pub split: Option<crate::checker::exhaustive::Split>,
+    /// See [`Explorer::samples_wanted`].
+    pub samples: bool,
+}
+
+/// What an [`Explorer`] did in a round, for the others and for whoever decides when the
+/// search ends.
+#[derive(Default)]
+pub(crate) struct Round {
+    /// Its schedules before the round.
+    pub start: usize,
+    pub schedules: usize,
+    pub cost: u64,
+    /// The schedules that reached behavior new to this search, numbered within the round.
+    pub novel: Vec<(usize, crate::checker::coverage::CoverageInfo)>,
+    /// The [`failure_signature`]s of all its distinct failures so far.
+    pub bugs: Vec<String>,
+    pub exhausting: bool,
+    /// Its part of the exhaustive search is complete.
+    pub complete: bool,
+    pub done: bool,
+    pub cancelled: bool,
+    /// See [`Strategy::settle_work`].
+    pub spare_work: u64,
+    pub owed_work: u64,
+}
+
+impl<'a, 'p> Explorer<'a, 'p> {
+    pub(crate) fn new(
+        checker: &'a Checker<'p>,
+        tc: &'a TestCase,
+        opts: CheckerOptions,
+        role: Role,
+    ) -> Result<Explorer<'a, 'p>, String> {
+        let prog = checker.prog;
+        let Prepared { module, main, assignment, time, config } = checker.prepare(tc, &opts)?;
+        let rng: SharedRandom = Rc::new(RefCell::new(RandomValueGenerator::new(opts.seed)));
+        let has_hot = prog.states.iter().any(|s| s.temperature == crate::sema::Temperature::Hot);
+        let searchable = checker.foreign.as_ref().is_none_or(|f| f.searchable());
+        // a step's footprint does not record clocks or foreign state
+        let local_steps = opts.partial_order && time.is_none() && checker.foreign.is_none();
+        // auto mode skips exhaustive search when it could not prove anything; with time
+        // tracking the state hash covers the clocks (see `statehash`)
+        let mut strategy = build_strategy(&opts, &rng, has_hot, searchable, role.split, local_steps)?;
+        let is_replay = opts.strategy == StrategyKind::Replay;
+
+        let result = CheckResult { strategy_description: strategy.description(), ..Default::default() };
+        let guided = !opts.upstream_feedback
+            && matches!(
+                opts.strategy,
+                StrategyKind::Auto | StrategyKind::Feedback | StrategyKind::FeedbackPct | StrategyKind::FeedbackPos
+            );
+        let code = if guided && checker.code.probes.is_empty() {
+            checker.guided_code.get_or_init(|| crate::checker::compile::compile_program_with_probes(prog))
+        } else {
+            &checker.code
+        };
+        // what counts as new coverage: not whether a mutant's change would change a value,
+        // and, guided, not conditions (`with_condition_guidance` counts their edges)
+        let guidance_probes = {
+            use crate::checker::bytecode::ProbeKind;
+            let skip = |k: ProbeKind| {
+                k == ProbeKind::Changes || (guided && matches!(k, ProbeKind::ConditionTrue | ProbeKind::ConditionFalse))
+            };
+            (guided || code.probes.iter().any(|p| skip(p.kind))).then(|| {
+                let mut mask = crate::checker::coverage::ProbeSet::default();
+                for (id, probe) in code.probes.iter().enumerate() {
+                    if !skip(probe.kind) {
+                        mask.insert(id as u32);
+                    }
+                }
+                Rc::new(mask)
+            })
+        };
+        let coverage_tables = (opts.activity_coverage || guided).then(|| checker.coverage_tables());
+        let verbose_json = (opts.verbose && opts.json_trace && !is_replay).then(Vec::new);
+        let driver_facts = opts
+            .driver_machines
+            .clone()
+            .filter(|_| !is_replay)
+            .map(|d| crate::checker::driver_facts::DriverFacts::new(d, main));
+        let branching = (opts.branching && !is_replay).then(crate::checker::branching::Branching::default);
+        // Schedules of an exhaustive search resume at saved prefixes when a prefix holds
+        // everything the rest of the schedule reads: not clocks, foreign state or logs.
+        let checkpoint = opts.resume_prefixes
+            && matches!(opts.strategy, StrategyKind::Auto | StrategyKind::Dfs | StrategyKind::RandomDfs)
+            && time.is_none()
+            && checker.foreign.is_none()
+            && !config.logging
+            && !opts.inspection_trace;
+        if checkpoint {
+            strategy.track_initial_prefix();
+        }
+        // what an earlier search on this thread copied is not this one's
+        crate::checker::value::take_copied();
+        Ok(Explorer {
+            checker,
+            tc,
+            main,
+            module,
+            assignment,
+            time,
+            config,
+            code,
+            guidance_probes,
+            coverage_tables,
+            guided,
+            is_replay,
+            searchable,
+            has_hot,
+            checkpoint,
+            samples_wanted: role.samples,
+            result,
+            bugs: Vec::new(),
+            samples: Vec::new(),
+            tasks_used: 1,
+            verbose_json,
+            depth_bound_hits: 0,
+            coverage_epoch: strategy.coverage_epoch(),
+            phase_coverage: Default::default(),
+            driver_facts,
+            branching,
+            buffers: Default::default(),
+            prefixes: Vec::new(),
+            seen: Default::default(),
+            novel: Vec::new(),
+            schedules: 0,
+            cost: 0,
+            done: false,
+            strategy,
+            opts,
+        })
+    }
+
+    /// Explores for about `cost` (0: until the search is done), with `granted` exhaustive
+    /// work that other parts of a split search left over.
+    pub(crate) fn round(&mut self, cost: u64, granted: u64, out: &mut dyn Output) -> Round {
+        self.strategy.grant_work(granted);
+        let (start, cost_before) = (self.schedules, self.cost);
+        self.run(cost, out);
+        let (spare_work, owed_work) = self.strategy.settle_work();
+        Round {
+            start,
+            schedules: self.schedules - start,
+            cost: self.cost - cost_before,
+            novel: std::mem::take(&mut self.novel).into_iter().map(|(n, c)| (n - start, c)).collect(),
+            bugs: self.bugs.iter().map(|(_, b)| b.signature()).collect(),
+            exhausting: !self.done && self.strategy.exhausting(),
+            complete: self.strategy.search_complete(),
+            done: self.done,
+            cancelled: self.result.cancelled,
+            spare_work,
+            owed_work,
+        }
+    }
+
+    /// Shares the states a part of a split exhaustive search explored in the last round.
+    /// Every part shares before any of them runs on.
+    pub(crate) fn share(&mut self) {
+        self.strategy.share_states();
+    }
+
+    /// Explores schedules until they cost `quantum` (0: no limit) or the search is done.
+    fn run(&mut self, quantum: u64, out: &mut dyn Output) {
+        use crate::checker::effort::Executed;
+        let Explorer {
+            checker,
+            tc,
+            opts,
+            main,
+            module,
+            assignment,
+            time,
+            config,
+            strategy,
+            code,
+            guidance_probes,
+            coverage_tables,
+            guided,
+            is_replay,
+            checkpoint,
+            samples_wanted,
+            result,
+            bugs,
+            samples,
+            tasks_used,
+            verbose_json,
+            depth_bound_hits,
+            coverage_epoch,
+            phase_coverage,
+            driver_facts,
+            branching,
+            buffers,
+            prefixes,
+            seen,
+            novel,
+            schedules,
+            cost,
+            done,
+            ..
+        } = self;
+        let (prog, collect) = (checker.prog, opts.collects_bugs());
+        let out = RefCell::new(out);
+        let cancelled = || out.borrow_mut().cancelled();
+        let start = *cost;
+        while !*done && (quantum == 0 || *cost - start < quantum) {
+            if out.borrow_mut().cancelled() {
+                result.cancelled = true;
+                break;
+            }
+            if *coverage_epoch != strategy.coverage_epoch() {
+                if let Some(info) = result.coverage.take() {
+                    phase_coverage.insert(*coverage_epoch, info);
+                }
+                *coverage_epoch = strategy.coverage_epoch();
+                result.coverage = phase_coverage.remove(coverage_epoch);
+            }
+            let i = *schedules;
+            *schedules += 1;
+            let schedule = *schedules;
+            if !*is_replay && should_print(schedule) {
+                out.borrow_mut().line(&format!("..... Schedule #{}", schedule));
+            }
+            // The first schedules, then every 64th: the averages hold at little cost. A
+            // counted schedule runs from the start, since its counts cover all of it.
+            let counts_branching = branching.is_some() && i.is_multiple_of(if i < 64 { 8 } else { 64 });
+            // the prefixes of the path this schedule replays, if it is one of the search
+            let replayed = if *checkpoint { strategy.replayed_decisions() } else { None };
+            match replayed {
+                Some(limit) => {
+                    while prefixes.last().is_some_and(|p| p.depth() > limit) {
+                        // its memory serves the prefixes this schedule saves
+                        let spare = &mut buffers.spare_prefixes;
+                        spare.extend(prefixes.pop().filter(|_| spare.len() < 64));
+                    }
+                }
+                None if !strategy.exhausting() => {
+                    prefixes.clear();
+                    buffers.spare_prefixes.clear();
+                }
+                None => {}
+            }
+            let bug_found;
+            {
+                let setup = Setup {
+                    cancelled: (opts.strategy == StrategyKind::Auto).then_some(&cancelled as &dyn Fn() -> bool),
+                    assignment: *assignment,
+                    foreign: checker.foreign.clone(),
+                    time: time.clone(),
+                    json_trace: verbose_json
+                        .as_ref()
+                        .is_some_and(|v| opts.verbose_trace_schedules == 0 || v.len() < opts.verbose_trace_schedules),
+                    coverage: coverage_tables.as_ref().map(|t| {
+                        let cov = Coverage::new(t.clone(), result.coverage.take().unwrap_or_default())
+                            .with_condition_guidance(*guided);
+                        match &guidance_probes {
+                            Some(mask) => cov.with_guidance_probes(mask.clone()),
+                            None => cov,
+                        }
+                    }),
+                    driver_facts: driver_facts.take(),
+                    branching: branching.take_if(|_| counts_branching),
+                    buffers: std::mem::take(buffers),
+                    ..Setup::default()
+                };
+                let mut rt = Runtime::new(prog, code, module, config, &mut **strategy, setup);
+                let previous_coverage = rt.coverage.as_ref().map_or(0, |c| c.feature_count());
+                if replayed.is_some() && !counts_branching && rt.resume_last_prefix(prefixes, SAVE_EVERY) {
+                    result.restored_prefixes += 1;
+                } else {
+                    rt.run_test_saving(*main, &tc.name, replayed.map(|_| (&mut *prefixes, SAVE_EVERY)));
+                }
+                if rt.bug.is_none() {
+                    rt.check_hot_monitors_at_termination();
+                }
+                let new_coverage =
+                    rt.coverage.as_ref().map_or(0, |c| c.feature_count()).saturating_sub(previous_coverage);
+                rt.strategy.observe_progress(new_coverage, rt.bug.as_deref());
+                // Each phase of auto mode keeps its own coverage to steer its search, so what
+                // is new there may repeat what another phase reached. New to a phase is
+                // rare: the cost is that of walking one coverage record.
+                if let Some(c) = rt.coverage.as_ref().filter(|_| new_coverage > 0 && !*is_replay) {
+                    let features = c.guiding_features();
+                    if seen.add_new(&features) {
+                        result.last_novel = schedule;
+                        novel.push((schedule, features));
+                    }
+                }
+                if rt.strategy.wants_feedback() {
+                    let tokens = rt.timeline.tokens();
+                    let timeline = tokens.join(";");
+                    let minhash = if rt.strategy.wants_minhash() {
+                        crate::checker::feedback::timeline_minhash(tokens.iter().map(String::as_str))
+                    } else {
+                        Vec::new()
+                    };
+                    let reached: Vec<(String, usize)> =
+                        rt.scenarios.iter().map(|s| (s.name.clone(), s.reached.len())).collect();
+                    let satisfied: Vec<String> =
+                        rt.scenarios.iter().filter(|s| s.satisfied).map(|s| s.name.clone()).collect();
+                    rt.strategy.observe_timeline(&timeline, &minhash, &reached, &satisfied);
+                }
+
+                bug_found = rt.bug.is_some();
+                if !*is_replay {
+                    out.borrow_mut().schedule_finished(schedule, rt.bug.as_deref());
+                }
+                let test_task_id = *tasks_used + 1;
+                *tasks_used += 1 + rt.handler_starts;
+                if let (Some(all), Some(j)) = (verbose_json.as_mut(), rt.json.take()) {
+                    all.push(j.to_json(false));
+                    if all.len() == opts.verbose_trace_schedules {
+                        out.borrow_mut().line(&format!(
+                            "..... The verbose JSON trace keeps the first {} schedules only.",
+                            all.len()
+                        ));
+                    }
+                }
+                if opts.verbose {
+                    for l in &rt.log {
+                        out.borrow_mut().line(l);
+                    }
+                }
+                // upstream reports the bug through a console that is redirected to a null
+                // writer while a schedule runs, so it only shows in verbose mode
+                if let Some(b) = rt.bug.as_ref().filter(|_| opts.verbose) {
+                    out.borrow_mut().error(b);
+                }
+                // GatherTestingStatistics
+                let steps = rt.strategy.scheduled_steps();
+                let reached_max = rt.strategy.has_reached_max_steps();
+                if !*is_replay {
+                    out.borrow_mut().schedule_bounded(reached_max, steps);
+                }
+                let fair = rt.strategy.is_fair();
+                // Keep a small, explicit sample of real executions, not a trace for every
+                // search prefix. Replay after exploration so logging does not slow search.
+                if opts.inspection_trace
+                    && *samples_wanted
+                    && schedule <= 12
+                    && steps <= 2000
+                    && (rt.ran_to_end() || bug_found || rt.bound_hit_at.is_some())
+                {
+                    let mut trace = rt.trace.clone();
+                    trace.is_fair = fair;
+                    trace.liveness_temperature_threshold = Some(config.liveness_temperature_threshold);
+                    samples.push((
+                        schedule,
+                        if bug_found {
+                            "failed"
+                        } else if rt.bound_hit_at.is_some() {
+                            "bounded"
+                        } else {
+                            "completed"
+                        }
+                        .to_string(),
+                        steps,
+                        BugSchedule {
+                            trace,
+                            bound_hit_at: rt.bound_hit_at,
+                            strategy_description: rt.bug_strategy_description.clone(),
+                            bug: rt.bug.clone(),
+                            report_text: String::new(),
+                            test_task_id,
+                            identity: None,
+                            hot_specs: Vec::new(),
+                        },
+                    ));
+                }
+                let r = &mut result.report;
+                r.max_step_work = r.max_step_work.max(rt.peak_step_work.max(rt.step_work));
+                r.max_machines = r.max_machines.max(rt.machines.len());
+                r.max_inbox = r.max_inbox.max(rt.peak_inbox);
+                // collecting distinct failures, a bug counts only the first time
+                let admitted = rt.bug.as_ref().is_some_and(|b| {
+                    let signature = || failure_signature(b, rt.bug_identity.as_ref());
+                    !collect || (bugs.len() < opts.max_bugs && !bugs.iter().any(|(_, f)| f.signature() == signature()))
+                });
+                if let Some(b) = rt.bug.as_ref().filter(|_| admitted) {
+                    r.push_bug(b.clone(), rt.bug_identity.clone(), rt.bug_hot_specs().to_vec());
+                }
+                if fair {
+                    r.explored_fair_schedules += 1;
+                    r.total_fair_steps += steps;
+                    r.min_fair_steps = Some(r.min_fair_steps.map_or(steps, |m| m.min(steps)));
+                    r.max_fair_steps = Some(r.max_fair_steps.map_or(steps, |m| m.max(steps)));
+                    if reached_max {
+                        r.max_fair_steps_hit_in_fair += 1;
+                    }
+                    if opts.steps.unfair > 0 && steps >= opts.steps.unfair {
+                        r.max_unfair_steps_hit_in_fair += 1;
+                    }
+                } else {
+                    r.explored_unfair_schedules += 1;
+                    if reached_max {
+                        r.max_unfair_steps_hit_in_unfair += 1;
+                    }
+                }
+                let abstract_timeline = rt.timeline.fingerprint();
+                // scenario coverage (all attached scenarios are tracked, even if never reached)
+                for sc in &rt.scenarios {
+                    let cov = r.scenario(&sc.name);
+                    cov.max_states_reached = cov.max_states_reached.max(sc.reached.len());
+                    if sc.total_states > 0 {
+                        cov.total_states = sc.total_states;
+                    }
+                    if sc.satisfied {
+                        if let Some(w) = &sc.witness {
+                            super::runtime::ScenarioWitness::retain_best(&mut cov.witness, w);
+                        }
+                        cov.trigger_count += 1;
+                        cov.satisfying_timelines.insert(abstract_timeline);
+                    }
+                }
+                r.timelines.insert(abstract_timeline);
+                if rt.bound_hit_at.is_some() {
+                    *depth_bound_hits += 1;
+                }
+                if let Some(e) = rt.strategy.replay_error() {
+                    result.replay_error = Some(e);
+                }
+                // a replay logs as it goes: no logged re-run records the event order
+                if *is_replay && bug_found {
+                    result.event_order = rt.bug_event_order().to_vec();
+                }
+                if admitted && !*is_replay && (collect || bugs.is_empty()) {
+                    let mut trace = rt.trace.clone();
+                    trace.is_fair = fair;
+                    stamp_header(&mut trace, tc, opts, config, time.as_ref());
+                    let found = BugSchedule {
+                        trace,
+                        bound_hit_at: rt.bound_hit_at,
+                        strategy_description: rt.bug_strategy_description.clone(),
+                        bug: rt.bug.clone(),
+                        report_text: result.report.text(opts, "<StrategyLog>"),
+                        test_task_id,
+                        identity: rt.bug_identity.clone(),
+                        hot_specs: rt.bug_hot_specs().to_vec(),
+                    };
+                    bugs.push((schedule, found));
+                }
+                if bug_found && !*is_replay && opts.full_exploration {
+                    let n = result.report.num_bugs;
+                    out.borrow_mut().line(&format!("..... Schedule #{} triggered bug #{} [task-0]", schedule, n));
+                }
+                *cost += Executed { copied: crate::checker::value::take_copied(), ..rt.executed() }.cost();
+                result.last_log = std::mem::take(&mut rt.log);
+                if let Some(c) = rt.coverage.take() {
+                    result.coverage = Some(c.into_info());
+                }
+                // Include the final snapshot of a sampled schedule, even when it
+                // finished within one sampling interval or was pruned/bounded.
+                rt.record_collection_sizes();
+                if let Some(mut b) = rt.branching.take() {
+                    b.schedules += 1;
+                    *branching = Some(b);
+                }
+                if let Some(mut d) = rt.driver_facts.take() {
+                    let stopped = !rt.ran_to_end();
+                    d.end_schedule(stopped, rt.bound_hit_at.is_some());
+                    *driver_facts = Some(d);
+                }
+                *buffers = rt.take_buffers();
+            }
+            // a bug that ends the run ends it, cancelled or not
+            let ended_by_bug = match collect {
+                true => bugs.len() >= opts.max_bugs,
+                false => !opts.full_exploration && result.report.num_bugs > 0,
+            };
+            // cancelling may have cut this schedule short, so it must not count as an
+            // explored branch of the exhaustive search
+            if opts.strategy == StrategyKind::Auto && !ended_by_bug && out.borrow_mut().cancelled() {
+                result.cancelled = true;
+                break;
+            }
+            let more = !*is_replay && !ended_by_bug && strategy.prepare_next_iteration();
+            *done = !more || (opts.iterations > 0 && *schedules >= opts.iterations);
+        }
+        *done |= result.cancelled;
+    }
+
+    /// Ends the search: everything it explored.
+    pub(crate) fn finish(self) -> Exploration {
+        let Explorer {
+            opts,
+            time,
+            mut strategy,
+            is_replay,
+            searchable,
+            has_hot,
+            mut result,
+            bugs,
+            samples,
+            verbose_json,
+            depth_bound_hits,
+            phase_coverage,
+            driver_facts,
+            branching,
+            cost,
+            ..
+        } = self;
+        for earlier in phase_coverage.into_values() {
+            result.coverage = Some(match result.coverage.take() {
+                Some(mut current) => {
+                    current.merge(earlier);
+                    current
+                }
+                None => earlier,
+            });
+        }
+        let unverifiable = if !searchable {
+            Some("the program's foreign functions may keep state or values the search cannot hash (see ForeignFunctions::searchable).".to_string())
+        } else {
+            result.replay_error.clone().filter(|_| !is_replay)
+        };
+        result.exhaustive = strategy.exhaustive_stats().map(|s| crate::checker::exhaustive::SearchStats {
+            depth_bound_hits: if opts.strategy == StrategyKind::Auto { s.depth_bound_hits } else { depth_bound_hits },
+            hot_monitors: has_hot,
+            unverifiable,
+            ..s
+        });
+        result.scheduler_stats = strategy.scheduler_stats();
+        result.time_tracked = time.is_some();
+        result.branching = branching;
+        result.driver_facts = driver_facts;
+        result.verbose_json_trace = verbose_json.map(|v| crate::checker::jsonlog::Json::Arr(v).to_pretty());
+        let live_graph = strategy.take_live_graph();
+        result.cost = cost;
+        Exploration { result, bugs, samples, time, live_graph, superseded: false }
+    }
 }
 
 /// A compiled program ready to be checked.
@@ -1053,16 +1521,16 @@ impl<'p> Checker<'p> {
         })
     }
 
-    /// Runs one test case (`TestingEngine.Run`).
+    /// Runs one test case (`TestingEngine.Run`) as one search on the calling thread.
+    /// [`Checker::search`] runs a larger search on several threads.
     pub fn check(&self, tc: &TestCase, opts: &CheckerOptions, out: &mut dyn Output) -> Result<CheckResult, String> {
         self.announce(tc, opts, out)?;
-        let pool = WorkerPool::new(1);
-        let part = self.explore(tc, opts, &pool, 0, out)?;
+        let part = super::rounds::run_alone(self, tc, opts, out)?;
         Ok(self.finish(tc, opts, vec![part]))
     }
 
     /// Checks that `tc` can run with `opts` and prints which strategy explores it: the
-    /// start of [`Checker::check`], done once for all workers.
+    /// start of [`Checker::check`].
     pub fn announce(&self, tc: &TestCase, opts: &CheckerOptions, out: &mut dyn Output) -> Result<(), String> {
         self.prepare(tc, opts)?;
         let seed_opt = if opts.strategy.reports_seed() { format!(" (seed:{})", opts.seed) } else { String::new() };
@@ -1103,439 +1571,9 @@ impl<'p> Checker<'p> {
         Ok(Prepared { module, main, assignment, time, config: run_config(opts) })
     }
 
-    /// Explores worker `index`'s share of the schedules of `tc` (see [`WorkerPool`]);
-    /// `opts` are the options of the whole run. Stops early when `out` is cancelled or
-    /// another worker of `pool` finds a bug.
-    pub fn explore(
-        &self,
-        tc: &TestCase,
-        opts: &CheckerOptions,
-        pool: &WorkerPool,
-        index: usize,
-        out: &mut dyn Output,
-    ) -> Result<Exploration, String> {
-        let out = RefCell::new(out);
-        let interrupted = || out.borrow_mut().cancelled() || pool.stopped();
-        // a worker of a pool larger than the schedule count may have none to explore
-        let worker_opts = pool.worker_options(index, opts);
-        // every worker of a split exhaustive search orders the shared choices alike
-        let run_seed = opts.seed;
-        let idle = opts.iterations > 0 && worker_opts.iterations == 0;
-        let opts = &worker_opts;
-        let prog = self.prog;
-        let Prepared { module, main, assignment, time, config } = self.prepare(tc, opts)?;
-        let rng: SharedRandom = Rc::new(RefCell::new(RandomValueGenerator::new(opts.seed)));
-        let has_hot = prog.states.iter().any(|s| s.temperature == crate::sema::Temperature::Hot);
-        let searchable = self.foreign.as_ref().is_none_or(|f| f.searchable());
-        let split = (pool.count > 1)
-            .then(|| crate::checker::exhaustive::Split::new(pool.count, index, run_seed, pool.shared.clone()));
-        // a step's footprint does not record clocks or foreign state
-        let local_steps = opts.partial_order && time.is_none() && self.foreign.is_none();
-        // auto mode skips exhaustive search when it could not prove anything; with time
-        // tracking the state hash covers the clocks (see `statehash`)
-        let mut strategy = build_strategy(opts, &rng, has_hot, searchable, split, local_steps)?;
-        let is_replay = opts.strategy == StrategyKind::Replay;
-
-        let mut result = CheckResult { strategy_description: strategy.description(), ..Default::default() };
-        let max_iterations = if is_replay { 1 } else { opts.iterations };
-        let mut i = 0usize;
-        let mut first_bug: Option<BugSchedule> = None;
-        let mut more_bugs = Vec::new();
-        let collect = opts.collects_bugs();
-        let mut samples = Vec::new();
-        let mut won = false;
-        // `Task.Id`s are handed out in order: one for the engine, then per schedule one for
-        // the test task and one per machine event handler run
-        let mut tasks_used = 1u64;
-        let guided = !opts.upstream_feedback
-            && matches!(
-                opts.strategy,
-                StrategyKind::Auto | StrategyKind::Feedback | StrategyKind::FeedbackPct | StrategyKind::FeedbackPos
-            );
-        let code = if guided && self.code.probes.is_empty() {
-            self.guided_code.get_or_init(|| crate::checker::compile::compile_program_with_probes(prog))
-        } else {
-            &self.code
-        };
-        // what counts as new coverage: not whether a mutant's change would change a value,
-        // and, guided, not conditions (`with_condition_guidance` counts their edges)
-        let guidance_probes = {
-            use crate::checker::bytecode::ProbeKind;
-            let skip = |k: ProbeKind| {
-                k == ProbeKind::Changes || (guided && matches!(k, ProbeKind::ConditionTrue | ProbeKind::ConditionFalse))
-            };
-            (guided || code.probes.iter().any(|p| skip(p.kind))).then(|| {
-                let mut mask = crate::checker::coverage::ProbeSet::default();
-                for (id, probe) in code.probes.iter().enumerate() {
-                    if !skip(probe.kind) {
-                        mask.insert(id as u32);
-                    }
-                }
-                Rc::new(mask)
-            })
-        };
-        let coverage_tables = (opts.activity_coverage || guided).then(|| self.coverage_tables());
-        let mut verbose_json = (opts.verbose && opts.json_trace && !is_replay).then(Vec::new);
-        let mut depth_bound_hits = 0usize;
-        let mut coverage_epoch = strategy.coverage_epoch();
-        let mut phase_coverage = std::collections::BTreeMap::new();
-        let mut reported_complete = false;
-        let mut driver_facts = opts
-            .driver_machines
-            .clone()
-            .filter(|_| !is_replay)
-            .map(|d| crate::checker::driver_facts::DriverFacts::new(d, main));
-        let mut branching = (opts.branching && !is_replay).then(crate::checker::branching::Branching::default);
-        // memory each schedule leaves for the next (see `Buffers`)
-        let mut buffers = crate::checker::runtime::Buffers::default();
-        // Schedules of an exhaustive search resume at saved prefixes when a prefix holds
-        // everything the rest of the schedule reads: not clocks, foreign state or logs.
-        let checkpoint = opts.resume_prefixes
-            && matches!(opts.strategy, StrategyKind::Auto | StrategyKind::Dfs | StrategyKind::RandomDfs)
-            && time.is_none()
-            && self.foreign.is_none()
-            && !config.logging
-            && !opts.inspection_trace;
-        if checkpoint {
-            strategy.track_initial_prefix();
-        }
-        let mut prefixes: Vec<crate::checker::runtime::Prefix> = Vec::new();
-        while !idle && (max_iterations == 0 || i < max_iterations) {
-            if out.borrow_mut().cancelled() {
-                result.cancelled = true;
-                break;
-            }
-            if pool.stopped() {
-                break;
-            }
-            if coverage_epoch != strategy.coverage_epoch() {
-                if let Some(info) = result.coverage.take() {
-                    phase_coverage.insert(coverage_epoch, info);
-                }
-                coverage_epoch = strategy.coverage_epoch();
-                result.coverage = phase_coverage.remove(&coverage_epoch);
-            }
-            // the schedule's number among those of all workers
-            let schedule = pool.started.fetch_add(1, Ordering::Relaxed) + 1;
-            if !is_replay && should_print(schedule) {
-                out.borrow_mut().line(&format!("..... Schedule #{}", schedule));
-            }
-            // The first schedules, then every 64th: the averages hold at little cost. A
-            // counted schedule runs from the start, since its counts cover all of it.
-            let counts_branching = branching.is_some() && i.is_multiple_of(if i < 64 { 8 } else { 64 });
-            // the prefixes of the path this schedule replays, if it is one of the search
-            let replayed = if checkpoint { strategy.replayed_decisions() } else { None };
-            match replayed {
-                Some(limit) => {
-                    while prefixes.last().is_some_and(|p| p.depth() > limit) {
-                        // its memory serves the prefixes this schedule saves
-                        let spare = &mut buffers.spare_prefixes;
-                        spare.extend(prefixes.pop().filter(|_| spare.len() < 64));
-                    }
-                }
-                None if !strategy.exhausting() => {
-                    prefixes.clear();
-                    buffers.spare_prefixes.clear();
-                }
-                None => {}
-            }
-            let bug_found;
-            {
-                let setup = Setup {
-                    cancelled: (opts.strategy == StrategyKind::Auto).then_some(&interrupted as &dyn Fn() -> bool),
-                    assignment,
-                    foreign: self.foreign.clone(),
-                    time: time.clone(),
-                    json_trace: verbose_json
-                        .as_ref()
-                        .is_some_and(|v| opts.verbose_trace_schedules == 0 || v.len() < opts.verbose_trace_schedules),
-                    coverage: coverage_tables.as_ref().map(|t| {
-                        let cov = Coverage::new(t.clone(), result.coverage.take().unwrap_or_default())
-                            .with_condition_guidance(guided);
-                        match &guidance_probes {
-                            Some(mask) => cov.with_guidance_probes(mask.clone()),
-                            None => cov,
-                        }
-                    }),
-                    driver_facts: driver_facts.take(),
-                    branching: branching.take_if(|_| counts_branching),
-                    buffers: std::mem::take(&mut buffers),
-                    ..Setup::default()
-                };
-                let mut rt = Runtime::new(prog, code, module, &config, &mut *strategy, setup);
-                let previous_coverage = rt.coverage.as_ref().map_or(0, |c| c.feature_count());
-                if replayed.is_some() && !counts_branching && rt.resume_last_prefix(&mut prefixes, SAVE_EVERY) {
-                    result.restored_prefixes += 1;
-                } else {
-                    rt.run_test_saving(main, &tc.name, replayed.map(|_| (&mut prefixes, SAVE_EVERY)));
-                }
-                if rt.bug.is_none() {
-                    rt.check_hot_monitors_at_termination();
-                }
-                let new_coverage =
-                    rt.coverage.as_ref().map_or(0, |c| c.feature_count()).saturating_sub(previous_coverage);
-                rt.strategy.observe_progress(new_coverage, rt.bug.as_deref());
-                // new to this search's own record; the run counts it only if no other
-                // search or worker reached it first
-                let novel =
-                    new_coverage > 0 && !is_replay && rt.coverage.as_ref().is_some_and(|c| pool.adds_behavior(c));
-                if novel {
-                    out.borrow_mut().schedule_novel(schedule);
-                }
-                if rt.strategy.wants_feedback() {
-                    let tokens = rt.timeline.tokens();
-                    let timeline = tokens.join(";");
-                    let minhash = if rt.strategy.wants_minhash() {
-                        crate::checker::feedback::timeline_minhash(tokens.iter().map(String::as_str))
-                    } else {
-                        Vec::new()
-                    };
-                    let reached: Vec<(String, usize)> =
-                        rt.scenarios.iter().map(|s| (s.name.clone(), s.reached.len())).collect();
-                    let satisfied: Vec<String> =
-                        rt.scenarios.iter().filter(|s| s.satisfied).map(|s| s.name.clone()).collect();
-                    rt.strategy.observe_timeline(&timeline, &minhash, &reached, &satisfied);
-                }
-
-                bug_found = rt.bug.is_some();
-                if !is_replay {
-                    out.borrow_mut().schedule_finished(schedule, rt.bug.as_deref());
-                }
-                let test_task_id = tasks_used + 1;
-                tasks_used += 1 + rt.handler_starts;
-                if let (Some(all), Some(j)) = (verbose_json.as_mut(), rt.json.take()) {
-                    all.push(j.to_json(false));
-                    if all.len() == opts.verbose_trace_schedules {
-                        out.borrow_mut().line(&format!(
-                            "..... The verbose JSON trace keeps the first {} schedules only.",
-                            all.len()
-                        ));
-                    }
-                }
-                if opts.verbose {
-                    for l in &rt.log {
-                        out.borrow_mut().line(l);
-                    }
-                }
-                // upstream reports the bug through a console that is redirected to a null
-                // writer while a schedule runs, so it only shows in verbose mode
-                if let Some(b) = rt.bug.as_ref().filter(|_| opts.verbose) {
-                    out.borrow_mut().error(b);
-                }
-                // GatherTestingStatistics
-                let steps = rt.strategy.scheduled_steps();
-                let reached_max = rt.strategy.has_reached_max_steps();
-                if !is_replay {
-                    out.borrow_mut().schedule_bounded(reached_max, steps);
-                }
-                let fair = rt.strategy.is_fair();
-                // Keep a small, explicit sample of real executions, not a trace for every
-                // search prefix. Replay after exploration so logging does not slow search.
-                if opts.inspection_trace
-                    && schedule <= 12
-                    && steps <= 2000
-                    && (rt.ran_to_end() || bug_found || rt.bound_hit_at.is_some())
-                {
-                    let mut trace = rt.trace.clone();
-                    trace.is_fair = fair;
-                    trace.liveness_temperature_threshold = Some(config.liveness_temperature_threshold);
-                    samples.push((
-                        schedule,
-                        if bug_found {
-                            "failed"
-                        } else if rt.bound_hit_at.is_some() {
-                            "bounded"
-                        } else {
-                            "completed"
-                        }
-                        .to_string(),
-                        steps,
-                        BugSchedule {
-                            trace,
-                            bound_hit_at: rt.bound_hit_at,
-                            strategy_description: rt.bug_strategy_description.clone(),
-                            bug: rt.bug.clone(),
-                            report_text: String::new(),
-                            test_task_id,
-                            identity: None,
-                            hot_specs: Vec::new(),
-                        },
-                    ));
-                }
-                let r = &mut result.report;
-                r.max_step_work = r.max_step_work.max(rt.peak_step_work.max(rt.step_work));
-                r.max_machines = r.max_machines.max(rt.machines.len());
-                r.max_inbox = r.max_inbox.max(rt.peak_inbox);
-                // collecting distinct failures, a bug counts only the first time its
-                // signature is found, by any worker
-                let admitted = rt.bug.as_ref().and_then(|b| match collect {
-                    true => pool.admit(index, failure_signature(b, rt.bug_identity.as_ref()), opts.max_bugs),
-                    false => Some(0),
-                });
-                if let (Some(b), Some(_)) = (&rt.bug, admitted) {
-                    r.push_bug(b.clone(), rt.bug_identity.clone(), rt.bug_hot_specs().to_vec());
-                }
-                if fair {
-                    r.explored_fair_schedules += 1;
-                    r.total_fair_steps += steps;
-                    r.min_fair_steps = Some(r.min_fair_steps.map_or(steps, |m| m.min(steps)));
-                    r.max_fair_steps = Some(r.max_fair_steps.map_or(steps, |m| m.max(steps)));
-                    if reached_max {
-                        r.max_fair_steps_hit_in_fair += 1;
-                    }
-                    if opts.steps.unfair > 0 && steps >= opts.steps.unfair {
-                        r.max_unfair_steps_hit_in_fair += 1;
-                    }
-                } else {
-                    r.explored_unfair_schedules += 1;
-                    if reached_max {
-                        r.max_unfair_steps_hit_in_unfair += 1;
-                    }
-                }
-                let abstract_timeline = rt.timeline.fingerprint();
-                // scenario coverage (all attached scenarios are tracked, even if never reached)
-                for sc in &rt.scenarios {
-                    let cov = r.scenario(&sc.name);
-                    cov.max_states_reached = cov.max_states_reached.max(sc.reached.len());
-                    if sc.total_states > 0 {
-                        cov.total_states = sc.total_states;
-                    }
-                    if sc.satisfied {
-                        if let Some(w) = &sc.witness {
-                            super::runtime::ScenarioWitness::retain_best(&mut cov.witness, w);
-                        }
-                        cov.trigger_count += 1;
-                        cov.satisfying_timelines.insert(abstract_timeline);
-                    }
-                }
-                r.timelines.insert(abstract_timeline);
-                if rt.bound_hit_at.is_some() {
-                    depth_bound_hits += 1;
-                }
-                if let Some(e) = rt.strategy.replay_error() {
-                    result.replay_error = Some(e);
-                }
-                // a replay logs as it goes: no logged re-run records the event order
-                if is_replay && bug_found {
-                    result.event_order = rt.bug_event_order().to_vec();
-                }
-                let keep = match collect {
-                    true => admitted.is_some(),
-                    false => bug_found && !is_replay && result.schedule_trace.is_none(),
-                };
-                if keep {
-                    if !collect {
-                        won = pool.claim(index, opts.full_exploration);
-                    }
-                    let mut trace = rt.trace.clone();
-                    trace.is_fair = fair;
-                    stamp_header(&mut trace, tc, opts, &config, time.as_ref());
-                    let found = BugSchedule {
-                        trace,
-                        bound_hit_at: rt.bound_hit_at,
-                        strategy_description: rt.bug_strategy_description.clone(),
-                        bug: rt.bug.clone(),
-                        report_text: result.report.text(opts, "<StrategyLog>"),
-                        test_task_id,
-                        identity: rt.bug_identity.clone(),
-                        hot_specs: rt.bug_hot_specs().to_vec(),
-                    };
-                    match admitted {
-                        // a later failure than the run's first, possibly this worker's first
-                        Some(n) if collect && n > 0 => more_bugs.push((n, found)),
-                        _ => {
-                            won |= collect;
-                            result.schedule_trace = Some(found.trace.to_text());
-                            result.first_bug_schedule = Some(schedule);
-                            first_bug = Some(found);
-                        }
-                    }
-                }
-                if bug_found && !is_replay && opts.full_exploration {
-                    let n = pool.bugs.fetch_add(1, Ordering::Relaxed) + 1;
-                    out.borrow_mut()
-                        .line(&format!("..... Schedule #{} triggered bug #{} [task-{}]", schedule, n, index));
-                }
-                result.last_log = std::mem::take(&mut rt.log);
-                if let Some(c) = rt.coverage.take() {
-                    result.coverage = Some(c.into_info());
-                }
-                // Include the final snapshot of a sampled schedule, even when it
-                // finished within one sampling interval or was pruned/bounded.
-                rt.record_collection_sizes();
-                if let Some(mut b) = rt.branching.take() {
-                    b.schedules += 1;
-                    branching = Some(b);
-                }
-                if let Some(mut d) = rt.driver_facts.take() {
-                    let stopped = !rt.ran_to_end();
-                    d.end_schedule(stopped, rt.bound_hit_at.is_some());
-                    driver_facts = Some(d);
-                }
-                buffers = rt.take_buffers();
-            }
-            // a bug that ends the run ends it, deadline or not
-            let ended_by_bug = match collect {
-                true => pool.stopped(),
-                false => !opts.full_exploration && result.report.num_bugs > 0,
-            };
-            if opts.strategy == StrategyKind::Auto && !ended_by_bug {
-                // the deadline may have cut this schedule short, so it must not count as
-                // an explored branch of the exhaustive search
-                let cancelled = out.borrow_mut().cancelled();
-                if cancelled || pool.stopped() {
-                    result.cancelled = cancelled;
-                    break;
-                }
-            }
-            let more = !is_replay && !ended_by_bug && strategy.prepare_next_iteration();
-            out.borrow_mut().exhausting(more && strategy.exhausting());
-            if !reported_complete && strategy.search_complete() {
-                reported_complete = true;
-                pool.exhausted();
-            }
-            if !more {
-                break;
-            }
-            i += 1;
-        }
-        for earlier in phase_coverage.into_values() {
-            result.coverage = Some(match result.coverage.take() {
-                Some(mut current) => {
-                    current.merge(earlier);
-                    current
-                }
-                None => earlier,
-            });
-        }
-        let unverifiable = if !searchable {
-            Some("the program's foreign functions may keep state or values the search cannot hash (see ForeignFunctions::searchable).".to_string())
-        } else {
-            result.replay_error.clone().filter(|_| !is_replay)
-        };
-        result.exhaustive = strategy.exhaustive_stats().map(|s| crate::checker::exhaustive::SearchStats {
-            depth_bound_hits: if opts.strategy == StrategyKind::Auto { s.depth_bound_hits } else { depth_bound_hits },
-            hot_monitors: has_hot,
-            unverifiable,
-            ..s
-        });
-        if let Some(stats) = &mut result.exhaustive {
-            for handoff in &mut stats.auto_handoffs {
-                handoff.worker = index + 1;
-            }
-        }
-        result.scheduler_stats = strategy.scheduler_stats();
-        result.time_tracked = time.is_some();
-        result.branching = branching;
-        result.driver_facts = driver_facts;
-        result.verbose_json_trace = verbose_json.map(|v| crate::checker::jsonlog::Json::Arr(v).to_pretty());
-        let live_graph = strategy.take_live_graph();
-        Ok(Exploration { result, first_bug, more_bugs, samples, won, time, live_graph })
-    }
-
-    /// Merges what the workers explored (see [`WorkerPool`]) and replays the reported bug
-    /// with logging on to produce its traces: the end of [`Checker::check`].
-    pub fn finish(&self, tc: &TestCase, opts: &CheckerOptions, parts: Vec<Exploration>) -> CheckResult {
+    /// Merges what the searches explored and replays the reported bugs with logging on to
+    /// produce their traces: the end of [`Checker::check`].
+    pub(crate) fn finish(&self, tc: &TestCase, opts: &CheckerOptions, parts: Vec<Exploration>) -> CheckResult {
         self.finish_run(tc, opts, parts, true)
     }
 
@@ -1546,7 +1584,7 @@ impl<'p> Checker<'p> {
         opts: &CheckerOptions,
         out: &mut dyn Output,
     ) -> Result<CheckResult, String> {
-        let part = self.explore(tc, opts, &WorkerPool::new(1), 0, out)?;
+        let part = super::rounds::run_alone(self, tc, opts, out)?;
         Ok(self.finish_run(tc, opts, vec![part], false))
     }
 
@@ -1558,12 +1596,26 @@ impl<'p> Checker<'p> {
         diagnostics: bool,
     ) -> CheckResult {
         let several = parts.len() > 1;
-        let Exploration { mut result, mut first_bug, mut more_bugs, mut samples, time, live_graph, .. } = merge(parts);
         let collect = opts.collects_bugs();
+        let Exploration { mut result, mut bugs, mut samples, time, live_graph, .. } = merge(parts);
+        if several {
+            // the bugs of the run, not of each search: distinct, in the order of their schedules
+            bugs.sort_by_key(|(n, _)| *n);
+            let mut found = BTreeSet::new();
+            bugs.retain(|(_, b)| !collect || found.insert(b.signature()));
+            bugs.truncate(if collect { opts.max_bugs } else { 1 });
+            result.report.set_bugs(bugs.iter().map(|(_, b)| b));
+        }
+        let mut bugs = bugs.into_iter();
+        let mut first_bug = bugs.next().map(|(n, bug)| {
+            result.first_bug_schedule = Some(n);
+            result.schedule_trace = Some(bug.trace.to_text());
+            bug
+        });
+        let mut more_bugs: Vec<BugSchedule> = bugs.map(|(_, b)| b).collect();
         if let Some(mut bug) = self.decide_liveness(tc, opts, &mut result, live_graph, time.as_ref()) {
             let signature = bug.signature();
-            let repeat =
-                collect && first_bug.iter().chain(more_bugs.iter().map(|(_, b)| b)).any(|b| b.signature() == signature);
+            let repeat = collect && first_bug.iter().chain(&more_bugs).any(|b| b.signature() == signature);
             if !repeat {
                 result.report.push_bug(
                     bug.bug.clone().unwrap_or_default(),
@@ -1577,7 +1629,7 @@ impl<'p> Checker<'p> {
                         result.first_bug_schedule = Some(0);
                         first_bug = Some(bug);
                     }
-                    Some(_) if collect => more_bugs.push((usize::MAX, bug)),
+                    Some(_) if collect => more_bugs.push(bug),
                     Some(_) => {}
                 }
             }
@@ -1612,14 +1664,9 @@ impl<'p> Checker<'p> {
                 }
             }
         }
-        if several && !opts.full_exploration && !collect {
-            // the run ends at the first bug; one another worker hit before it stopped is not
-            // reported (the reporting worker's bug comes first)
-            result.report.truncate_bugs(1);
-        }
         let Some(mut bug) = first_bug else { return result };
         if several {
-            // the report of all workers, not only the one that found the bug
+            // the report of the whole run, not only of the search that found the bug
             bug.report_text = result.report.text(opts, "<StrategyLog>");
         }
         let prog = self.prog;
@@ -1651,8 +1698,7 @@ impl<'p> Checker<'p> {
         if !config.logging {
             result.last_log = log;
         }
-        more_bugs.sort_by_key(|(n, _)| *n);
-        for (_, more) in more_bugs {
+        for more in more_bugs {
             let LoggedReplay { log, event_order, .. } =
                 self.logged_replay(tc, main, module, assignment, &config, &more, false, false, time.as_ref());
             let readable_trace = (!opts.verbose).then(|| format!("{}\n{}", log.join("\n"), more.report_text));
@@ -1703,30 +1749,28 @@ pub(super) fn run_config(opts: &CheckerOptions) -> Config {
     }
 }
 
-/// Merges the workers' explorations: the statistics and coverage of all of them; the bug,
-/// traces, logs and strategy description of the worker whose bug is reported (else of
-/// worker 0).
+/// Merges the searches of a run: the statistics, coverage and bugs of all of them.
 fn merge(parts: Vec<Exploration>) -> Exploration {
-    let mut parts = parts;
-    // the reporting worker first, so that its bug report comes first
-    if let Some(w) = parts.iter().position(|p| p.won) {
-        let winner = parts.remove(w);
-        parts.insert(0, winner);
-    }
     let mut parts = parts.into_iter();
-    let mut merged = parts.next().expect("at least one worker");
+    let mut merged = parts.next().expect("at least one search");
     let result = &mut merged.result;
     for p in parts {
         merged.samples.extend(p.samples);
-        merged.more_bugs.extend(p.more_bugs);
-        // the analysis needs every part of the search
-        merged.live_graph = match (merged.live_graph.take(), p.live_graph) {
-            (Some(mut a), Some(b)) => {
-                a.absorb(b);
-                Some(a)
-            }
-            _ => None,
-        };
+        merged.bugs.extend(p.bugs);
+        let first_part = std::mem::take(&mut merged.superseded);
+        if first_part {
+            merged.live_graph = p.live_graph;
+            result.exhaustive = p.result.exhaustive.clone();
+        } else {
+            // the analysis needs every part of the search
+            merged.live_graph = match (merged.live_graph.take(), p.live_graph) {
+                (Some(mut a), Some(b)) => {
+                    a.absorb(b);
+                    Some(a)
+                }
+                _ => None,
+            };
+        }
         let r = p.result;
         result.report.merge(r.report);
         result.cancelled |= r.cancelled;
@@ -1739,8 +1783,11 @@ fn merge(parts: Vec<Exploration>) -> Exploration {
                 result.scheduler_stats.push(stats);
             }
         }
-        // workers split one exhaustive search: complete only when every part is
+        result.cost += r.cost;
+        result.restored_prefixes += r.restored_prefixes;
+        // the parts split one exhaustive search: complete only when every part is
         match (&mut result.exhaustive, &r.exhaustive) {
+            _ if first_part => {}
             (Some(a), Some(b)) => a.combine(b),
             (Some(a), None) => a.finished = false,
             (None, Some(b)) => {

@@ -34,7 +34,7 @@ RUNS = HERE / "runs"
 IMAGE = "python:3.12-slim"
 OUTPUT_LIMIT = 16000
 LIMITS = {"calls": 40, "seconds": 20 * 60, "command_seconds": 120}
-GRADE_TIMEOUT = "10s"
+GRADE_EFFORT = "medium"
 MODEL_DIRS = ("PSrc", "PSpec", "PTst")
 
 ARMS = {
@@ -253,10 +253,10 @@ def write_model(dst: Path, task: str, bugs: list[str], tests: Path):
         + "".join(f"\t<PFile>./{d}/</PFile>\n" for d in MODEL_DIRS) + "</InputFiles>\n</Project>\n")
 
 
-def run_tests(model: Path, timeout: str = GRADE_TIMEOUT) -> dict:
+def run_tests(model: Path, effort: str = GRADE_EFFORT) -> dict:
     """Each test case's result with the snappea checker: ok, bug, or an error for the project."""
     r = subprocess.run([str(ROOT / "target/release/snappea"), "check", "Model.pproj", "--json", "--no-mutation",
-                        "--warn", "all", "--no-driver-limits", "--timeout", timeout, "--seed", "1", "--max-bugs", "1"],
+                        "--warn", "all", "--no-driver-limits", "--effort", effort, "--seed", "1", "--max-bugs", "1"],
                        cwd=model, text=True, capture_output=True)
     try:
         out = json.loads(r.stdout)
@@ -364,7 +364,7 @@ def cmd_calibrate(a):
                 write_model(model, task, [], task_dir(task) / "public")
                 shutil.rmtree(model / "PSrc")
                 shutil.copytree(task_dir(task) / "skeleton", model / "PSrc")
-                sk = run_tests(model, "2s")
+                sk = run_tests(model, "low")
             if "error" in sk:
                 problems.append(f"skeleton must compile with the public specs and tests: {sk['error']}")
         print(f"{task} [{', '.join(task_modes(task))}]: {len(ids)} bugs, starter {start['tests']} tests, reference {ref['tests']} tests: "
@@ -510,7 +510,7 @@ CHECK_RE = re.compile(r"(^|[;&|\s])(snappea|p)\s+(check|compile)\b")
 KINDS = [
     ("guide", r"\bsnappea\s+guide\b"),
     ("help", r"--help\b"),
-    ("mutation", r"check\s+mutation|--deny\s+mutation|--mutation-timeout"),
+    ("mutation", r"check\s+mutation|--deny\s+mutation"),
     ("lint", r"check\s+lint"),
     ("replay", r"\b(snappea|p)\s+replay\b"),
     ("check", r"\b(snappea|p)\s+(check|compile)\b"),

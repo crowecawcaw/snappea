@@ -19,7 +19,7 @@
 //! With `"progress": true` in the request, a running `snappea check` calls the import
 //! `env.snappea_progress(ptr, len)` a few times a second with a progress snapshot as
 //! UTF-8 JSON (see `snappea::driver::progress::Progress::to_json`), e.g.
-//! `{"phase":"check","test_case":"tcMain","schedules":1240,"elapsed":3.1,"time_limit":10,...}`.
+//! `{"phase":"check","test_case":"tcMain","schedules":1240,"elapsed":3.1,"time_limit":null,...}`.
 //! The buffer is only valid during the call. When targeting WebAssembly the import is
 //! required; it may do nothing.
 
@@ -195,7 +195,7 @@ mod tests {
         let source = "machine Main { var value: int; start state S { entry { if ($) { value = 1; } else { value = 2; } assert value > 0; } } } test tc [main=Main]: {Main};";
         let files = BTreeMap::from([("/work/m.p".to_string(), source.to_string())]);
         let args: Vec<String> =
-            ["check", "m.p", "tc", "--timeout", "1s", "--seed", "7", "--warn", "all", "--no-mutation"]
+            ["check", "m.p", "tc", "--effort", "low", "--seed", "7", "--warn", "all", "--no-mutation"]
                 .into_iter()
                 .map(String::from)
                 .collect();

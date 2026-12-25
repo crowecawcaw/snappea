@@ -27,7 +27,7 @@
  * inspection per ID plus every client done; dropping work cannot pass vacuously.
  *
  * Run positive tests TOGETHER to cover shared code (each narrow case can lack coverage):
- *   snappea check bounded-history.p tcFixedInputHistory tcSchedulerChoosesInterleaving tcGeneratedHistory tcConcurrentGeneratedHistory --no-mutation --timeout 5s
+ *   snappea check bounded-history.p tcFixedInputHistory tcSchedulerChoosesInterleaving tcGeneratedHistory tcConcurrentGeneratedHistory --no-mutation
  * Negative controls (each must fail its intended property, not compile/coverage):
  *   snappea check bounded-history.p tcBrokenInputHistory --no-mutation
  *   snappea check bounded-history.p tcBrokenGeneratedHistory --no-mutation

@@ -76,7 +76,7 @@ export function MiniPlayground() {
       }, 30_000);
       const req: Request = {
         kind: "check", files: { "Model.p": model, "Test.p": setup },
-        testCase: "tcTwoClients", timeout: 2, seed: 42, strict: false,
+        testCase: "tcTwoClients", effort: "low", seed: 42, strict: false,
         extraArgs: ["--no-mutation"],
       };
       w.postMessage({ id: 1, req });
@@ -90,7 +90,7 @@ export function MiniPlayground() {
   }
 
   const shared = encodeShared({
-    files: { "Model.p": model, "Test.p": setup }, open: "Model.p", testCase: "tcTwoClients", timeout: 2, extraArgs: "--no-mutation",
+    files: { "Model.p": model, "Test.p": setup }, open: "Model.p", testCase: "tcTwoClients", effort: "low", extraArgs: "--no-mutation",
   });
   const shareFits = shared.length <= MAX_SHARE_CHARS;
   const playground = shareFits ? `./playground.html#s=${shared}` : "./playground.html";

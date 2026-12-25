@@ -1,7 +1,7 @@
 /*
  * End-to-end CAS queue. Read README.md, then Contract.p (oracle), this file
  * (load/CAS clients), queue_store.py (implementation), test_queue.py (regressions).
- * Run: snappea check Queue.pproj --timeout 30s --deny mutation --json
+ * Run: snappea check Queue.pproj --deny mutation --json
  * Require zero incomplete searches, coverage gaps and undetected mutants.
  * Then: python -m pip install pysnappea pytest; python -m pytest -q
  * Bounds and ordering assumptions are in README.md.

@@ -162,9 +162,10 @@ snappea check [SOURCE...] [TEST...] [options]
         <p>
           Search is automatic: small models are searched exhaustively and can be proved; larger ones are sampled with
           several schedulers. Each passing test case gets a verdict: <code>proved</code>, <code>search settled</code>,
-          or <code>still finding new behavior</code>, which means it needs more time or a smaller test. Without{" "}
-          <code>--timeout</code> the test cases share a short time budget; set <code>--timeout</code> before trusting a
-          pass on a large model.
+          or <code>not settled</code>, which means it needs more effort or a smaller test. <code>--effort</code> sets how
+          far to search: <code>low</code> while editing, <code>medium</code> (the default) before finishing a change and
+          in CI, <code>high</code> for a nightly job. A level is an amount of work, not of time, so the result is the
+          same on every machine.
         </p>
         <p>
           When every test case passes, <code>check</code> then runs them against mutants: copies of the model with
@@ -175,7 +176,7 @@ snappea check [SOURCE...] [TEST...] [options]
         </p>
         <p>
           <code>snappea check lint</code> runs only the model lints, without exploring schedules.{" "}
-          <code>snappea check mutation</code> runs only mutation testing, with more time, e.g. as a CI gate.
+          <code>snappea check mutation</code> runs only mutation testing, and fails on mutants left untested, e.g. as a CI gate.
         </p>
         <p>
           A failing test case writes its <code>bug.txt</code> (read this first), <code>bug.schedule</code> for{" "}

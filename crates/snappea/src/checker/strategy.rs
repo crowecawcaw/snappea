@@ -85,8 +85,8 @@ impl StrategyKind {
     /// Whether workers with their own seeds can explore schedules with this strategy
     /// side by side: it learns nothing from other schedules that would make one worker's
     /// schedules worth less than a single checker's. The feedback strategies and `rl` learn
-    /// from earlier schedules, `dfs`/`random-dfs` keep one search on one worker and a
-    /// replay follows one schedule. `auto` qualifies: its workers split the exhaustive
+    /// from earlier schedules, `dfs`/`random-dfs` keep one search on one thread and a
+    /// replay follows one schedule. `auto` qualifies: its parts split the exhaustive
     /// phase between them (see [`crate::checker::exhaustive::Split`]).
     pub fn explores_independently(self) -> bool {
         matches!(
@@ -292,6 +292,15 @@ pub trait Strategy {
     fn exhausting(&self) -> bool {
         false
     }
+    /// Shares the states a part of a split exhaustive search explored since the last call.
+    fn share_states(&mut self) {}
+    /// Ends a round of a split exhaustive search: the work (in choices) this part no longer
+    /// needs, and what it did beyond its own.
+    fn settle_work(&mut self) -> (u64, u64) {
+        (0, 0)
+    }
+    /// Starts a round with `work` more of its own: a part that still owes some gives up.
+    fn grant_work(&mut self, _work: u64) {}
     /// Statistics of an exhaustive search.
     fn exhaustive_stats(&self) -> Option<crate::checker::exhaustive::SearchStats> {
         None

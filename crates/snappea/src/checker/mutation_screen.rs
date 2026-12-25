@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::compile::{compile_program_plain, compile_random_variant, Code};
+use super::effort::Executed;
 use super::engine::{run_config, CheckerOptions};
 use super::random::RandomValueGenerator;
 use super::runtime::{Prefix, Runtime, SavePolicy, Setup};
@@ -31,7 +32,8 @@ impl MutationScreen {
         Self { base: compile_program_plain(prog), corpus: None }
     }
 
-    /// Returns executed mutant schedules and whether one witnessed a failure.
+    /// Returns executed mutant schedules, whether one witnessed a failure, and what they
+    /// cost. Not the cost of the samples: which worker takes them depends on timing.
     /// Misses carry no verdict, including when no seed reaches the changed code.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn check(
@@ -43,11 +45,11 @@ impl MutationScreen {
         tc: &TestCase,
         opts: &CheckerOptions,
         cancelled: &dyn Fn() -> bool,
-    ) -> (usize, bool) {
+    ) -> (usize, bool, u64) {
         while let Some(parent) = original.fun(root).parent {
             root = parent;
         }
-        let (module, Some(main)) = original.test_case_module(tc) else { return (0, false) };
+        let (module, Some(main)) = original.test_case_module(tc) else { return (0, false, 0) };
         let setup = || Setup {
             assignment: original.test_case_assignment(tc),
             cancelled: Some(cancelled),
@@ -63,7 +65,7 @@ impl MutationScreen {
             let mut samples = Vec::new();
             for offset in 0..4 {
                 if cancelled() {
-                    return (0, false);
+                    return (0, false, 0);
                 }
                 let seed = opts.seed.wrapping_add(offset);
                 let rng = Rc::new(RefCell::new(RandomValueGenerator::new(seed)));
@@ -82,6 +84,8 @@ impl MutationScreen {
         }
         let mut code = None;
         let mut ran = 0;
+        let mut cost = 0;
+        super::value::take_copied();
         for sample in &self.corpus.as_ref().unwrap().1 {
             if cancelled() {
                 break;
@@ -106,11 +110,12 @@ impl MutationScreen {
             }
             rt.check_hot_monitors_at_termination();
             ran += 1;
+            cost += Executed { copied: super::value::take_copied(), ..rt.executed() }.cost();
             if rt.bug.is_some() && rt.bound_hit_at.is_none() && !cancelled() {
-                return (ran, true);
+                return (ran, true, cost);
             }
         }
-        (ran, false)
+        (ran, false, cost)
     }
 }
 
@@ -151,10 +156,8 @@ mod tests {
                 ..Default::default()
             };
             let mut screen = MutationScreen::new(&prog);
-            assert_eq!(
-                screen.check(&prog, &variant, mutant.fun.unwrap(), 0, &tests[0], &opts, &|| false),
-                (if original_fails { 0 } else { 4 }, false)
-            );
+            let (ran, bug, _) = screen.check(&prog, &variant, mutant.fun.unwrap(), 0, &tests[0], &opts, &|| false);
+            assert_eq!((ran, bug), (if original_fails { 0 } else { 4 }, false));
         }
     }
 }

@@ -11,7 +11,7 @@ questions:
 snappea guide example blob-publication --out /tmp
 cd /tmp/blob-publication
 python -m pip install pysnappea pytest  # distribution pysnappea; import snappea
-snappea check Publication.p --timeout 30s --deny mutation --json
+snappea check Publication.p --deny mutation --json
 python -m pytest -q
 ```
 

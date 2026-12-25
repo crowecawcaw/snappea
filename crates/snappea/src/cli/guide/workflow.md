@@ -56,16 +56,17 @@ a fixed variant only after the group is tried (`snappea guide modeling`).
 - Exit 1: a bug (fix the design, keep the scenario), a coverage gap (add a
   scenario) or an undetected mutant.
 - Exit 0: read each test's verdict. `proved` and `search settled` are done;
-  `still finding new behavior` is not: run longer once with the `--timeout` its
-  hint gives, or shrink the test.
+  `not settled` is not: shrink the test, or run it once with `--effort high`.
+- The same sources give the same result on every run and machine. Use
+  `--effort low` for a faster look while editing, the default before finishing.
 - A failing test lists up to 3 distinct failures (`--max-bugs`) and every spec still
   hot at the failure: read them all before changing the model. Lint failures do not
   stop the search; bugs come first.
 - Each undetected mutant usually means a missing assertion: add it, or suppress an
   equivalent one with a reason.
 - Do not finish with `--no-mutation` or `--warn coverage`. For the final check, pass
-  `--deny mutation`, which also fails on mutants not tested in time; then run
-  `snappea check mutation`, which allows longer.
+  `--deny mutation`, which also fails on mutants left untested; `--effort high`
+  also searches longer for a test that detects them.
 - Without a hot spec state the check is safety only: a lock stuck forever passes.
   Keep a spec hot until each liveness risk from step 1 resolves, and give each
   timeout, lease or retry a test where it is the only way forward.

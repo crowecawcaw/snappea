@@ -3,7 +3,7 @@ import { CUSTOM, DEMOS, loadDemo, sortPaths, type Demo } from "./demos";
 import { filesFromDrop, filesFromList } from "./importFiles";
 import { decodeShared, sharedFromHash, urlFor, MAX_SHARE_CHARS, type Shared } from "./share";
 import { PEditor } from "./editor/PEditor";
-import type { CheckResult, Diagnostic, Files, Progress } from "./protocol";
+import { EFFORTS, type CheckResult, type Diagnostic, type Effort, type Files, type Progress } from "./protocol";
 import { Runner } from "./runner";
 import { ScheduleExplorer } from "./trace/ScheduleExplorer";
 import { ModelOverview } from "./model/ModelOverview";
@@ -45,7 +45,8 @@ export function App() {
   const [open, setOpen] = useState("");
   const [tests, setTests] = useState<string[]>([]);
   const [testCase, setTestCase] = useState(DEMOS[0].testCase);
-  const [timeout, setTimeoutSeconds] = useState(10);
+  // the browser checks on one thread, so it starts with the fastest level
+  const [effort, setEffort] = useState<Effort>("low");
   const [seed, setSeed] = useState(randomSeed);
   const [fixedSeed, setFixedSeed] = useState(false);
   const [extraArgs, setExtraArgs] = useState("");
@@ -90,7 +91,7 @@ export function App() {
     setFiles(s.files);
     setOpen(s.files[s.open] !== undefined ? s.open : sortPaths(Object.keys(s.files))[0] ?? "");
     setTestCase(s.testCase ?? d.testCase);
-    setTimeoutSeconds(s.timeout ?? 10);
+    setEffort(s.effort ?? "low");
     setExtraArgs(s.extraArgs ?? d.extraArgs ?? "");
     setStrict(s.strict ?? false);
     setResult(undefined);
@@ -166,7 +167,7 @@ export function App() {
         files,
         open,
         testCase,
-        timeout,
+        effort,
         extraArgs: extraArgs || undefined,
         strict: strict || undefined,
       };
@@ -175,7 +176,7 @@ export function App() {
       if (url !== location.search + location.hash) history.replaceState(null, "", url);
     }, URL_DEBOUNCE_MS);
     return () => clearTimeout(t);
-  }, [loaded, demo, files, open, testCase, timeout, extraArgs, strict]);
+  }, [loaded, demo, files, open, testCase, effort, extraArgs, strict]);
 
   // Compile shortly after each edit: diagnostics and the list of test cases.
   useEffect(() => {
@@ -217,7 +218,7 @@ export function App() {
         {
           files,
           testCase,
-          timeout,
+          effort,
           seed: s,
           strict,
           extraArgs: splitArgs(extraArgs),
@@ -238,7 +239,7 @@ export function App() {
     } finally {
       setRunning(false);
     }
-  }, [running, testCase, fixedSeed, seed, runner, files, timeout, strict, extraArgs, print]);
+  }, [running, testCase, fixedSeed, seed, runner, files, effort, strict, extraArgs, print]);
 
   /** Runs a line typed in the console: a snappea command, or ls, cat, clear, help. */
   const runCommand = useCallback(async (line: string) => {
@@ -464,7 +465,7 @@ export function App() {
           </svg>
           Options
           <span className="muted">
-            {" "}· up to {timeout}s
+            {" "}· {effort} effort
             {fixedSeed ? ` · seed ${seed}` : ""}
             {strict ? " · strict" : ""}
             {extraArgs.trim() ? ` · ${extraArgs.trim()}` : ""}
@@ -472,15 +473,10 @@ export function App() {
         </summary>
         <div className="options-grid">
           <label>
-            Timeout (seconds)
-            <input
-              type="number"
-              inputMode="numeric"
-              min={1}
-              max={3600}
-              value={timeout}
-              onChange={(e) => setTimeoutSeconds(Math.min(3600, Math.max(1, Math.trunc(Number(e.target.value)) || 1)))}
-            />
+            Effort
+            <select value={effort} onChange={(e) => setEffort(e.target.value as Effort)}>
+              {EFFORTS.map((e) => <option key={e}>{e}</option>)}
+            </select>
           </label>
           <label>
             Seed

@@ -116,13 +116,7 @@ fn fault_recipes_check() {
     );
     let dir = temp("faults");
     std::fs::write(dir.join("faults.p"), model).unwrap();
-    // The search does not finish in the time limit, so whether it reaches the rare crash
-    // window behind the stale-epoch branch depends on the machine's speed: check the
-    // recipes find no bug, not that coverage.
-    let out = snappea(
-        &["check", "faults.p", "--no-mutation", "--warn", "coverage", "--timeout", "5s", "--format", "text"],
-        &dir,
-    );
+    let out = snappea(&["check", "faults.p", "--no-mutation", "--effort", "low", "--format", "text"], &dir);
     assert!(out.status.success(), "{}", text(&out));
 }
 
@@ -201,12 +195,12 @@ fn syntax_guide_model_passes_and_catches_a_missing_effect() {
     let model = &guide[start..start + guide[start..].find("```").unwrap()];
     let dir = temp("syntax");
     std::fs::write(dir.join("Example.p"), model).unwrap();
-    let ok = snappea(&["check", "Example.p", "--no-mutation", "--timeout", "5s"], &dir);
+    let ok = snappea(&["check", "Example.p", "--no-mutation", "--effort", "low"], &dir);
     assert!(ok.status.success(), "the syntax guide's model must pass:\n{}", text(&ok));
     let broken = model.replace("total = total + p.units;", "total = total;");
     assert_ne!(broken, model, "negative control did not change the model");
     std::fs::write(dir.join("Example.p"), broken).unwrap();
-    let bad = snappea(&["check", "Example.p", "--no-mutation", "--timeout", "5s"], &dir);
+    let bad = snappea(&["check", "Example.p", "--no-mutation", "--effort", "low"], &dir);
     assert_eq!(bad.status.code(), Some(1), "{}", text(&bad));
     assert!(text(&bad).contains("reply disagrees with requested additions"), "{}", text(&bad));
     std::fs::remove_dir_all(&dir).ok();
@@ -246,35 +240,35 @@ fn example_models_pass_and_their_broken_cases_fail_for_the_stated_reason() {
                 "tcGeneratedHistory",
                 "tcConcurrentGeneratedHistory",
                 "--no-mutation",
-                "--timeout",
-                "5s",
+                "--effort",
+                "low",
             ],
             None,
         ),
         (
             "bounded-history",
-            &["check", "bounded-history.p", "tcBrokenInputHistory", "--no-mutation", "--timeout", "5s"],
+            &["check", "bounded-history.p", "tcBrokenInputHistory", "--no-mutation", "--effort", "low"],
             Some("accepted=True with"),
         ),
         (
             "bounded-history",
-            &["check", "bounded-history.p", "tcBrokenGeneratedHistory", "--no-mutation", "--timeout", "5s"],
+            &["check", "bounded-history.p", "tcBrokenGeneratedHistory", "--no-mutation", "--effort", "low"],
             Some("accepted=True with"),
         ),
         (
             "bounded-history",
-            &["check", "bounded-history.p", "tcRejectedWriteChangesState", "--no-mutation", "--timeout", "5s"],
+            &["check", "bounded-history.p", "tcRejectedWriteChangesState", "--no-mutation", "--effort", "low"],
             Some("public stock 1, expected 0"),
         ),
-        ("cas-retry", &["check", "Balance.p", "--no-mutation", "--timeout", "5s"], None),
+        ("cas-retry", &["check", "Balance.p", "--no-mutation", "--effort", "low"], None),
         (
             "reservation",
-            &["check", "Reservation.p", "tcAtomicConditionalReserve", "tcTwoSequentialSuccesses", "--timeout", "5s"],
+            &["check", "Reservation.p", "tcAtomicConditionalReserve", "tcTwoSequentialSuccesses", "--effort", "low"],
             None,
         ),
         (
             "reservation",
-            &["check", "Reservation.p", "tcReadCheckWrite", "--timeout", "5s"],
+            &["check", "Reservation.p", "tcReadCheckWrite", "--effort", "low"],
             Some("reservations exceed available capacity"),
         ),
         ("durable-retry", &["check", "tcDurableRetry", "tcCompletedReplay", "tcConcurrentRetries"], None),

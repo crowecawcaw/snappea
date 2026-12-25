@@ -10,11 +10,15 @@ export interface CompileRequest {
   files: Files;
 }
 
+/** `snappea check --effort`. */
+export const EFFORTS = ["low", "medium", "high"] as const;
+export type Effort = (typeof EFFORTS)[number];
+
 export interface CheckRequest {
   kind: "check";
   files: Files;
   testCase: string;
-  timeout: number;
+  effort: Effort;
   seed: number;
   /** Fail on lint findings and coverage gaps, as the CLI does; otherwise report them as warnings. */
   strict: boolean;

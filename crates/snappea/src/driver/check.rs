@@ -8,18 +8,14 @@
 //! these steps; `snappea` shows the progress only with `--verbose`.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::time::Duration;
 
-use crate::checker::engine::{CheckResult, Checker, CheckerOptions, Exploration, Output, WorkerPool};
+use crate::checker::effort::{Effort, SearchLimits};
+use crate::checker::engine::{CheckResult, Checker, CheckerOptions, Ended, Output};
 use crate::checker::strategy::{ScheduleTrace, StrategyKind};
 
 use crate::driver::format_0_00;
 use crate::driver::progress::{Phase, Position, Tracker};
-use crate::host::{
-    full_path, report_and_exit, report_and_exit_hint, write_output, Color, Exit, Host, HostExt, Job, Stream, Threads,
-};
+use crate::host::{full_path, report_and_exit, report_and_exit_hint, write_output, Color, Exit, Host, HostExt, Stream};
 use crate::project::{self, Sources};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,9 +90,11 @@ pub struct CheckConfig {
     pub strategy: StrategyKind,
     pub strategy_bound: usize,
     pub iterations: usize,
-    /// Workers exploring schedules in parallel; `None` = one per CPU core. Upstream has
-    /// one, so `p check` keeps the default of 1.
+    /// When a test case's search has done enough, in counted work.
+    pub search: SearchLimits,
+    /// Threads to use; `None` = one per CPU core. Results do not depend on it.
     pub workers: Option<usize>,
+    /// The seed of the search; `None` draws one.
     pub seed: Option<u32>,
     /// Artifact subdirectory for a repeated expected-bug check.
     pub seed_artifact: Option<u32>,
@@ -110,12 +108,11 @@ pub struct CheckConfig {
     /// Steps a spec may stay hot before it is a liveness bug; `None` is half of
     /// `max_fair_steps`. A replay takes it from the schedule.
     pub liveness_threshold: Option<usize>,
-    /// Timeout in seconds; `None` disables it.
+    /// Time limit for each test case in seconds, as `p check --timeout`.
     pub timeout: Option<u32>,
-    /// This test case's share of a time budget for all of them, in seconds. Replaces
-    /// `timeout`, and the check stops sooner once coverage stops growing (see
-    /// [`Plateau`]), leaving the rest of the budget to the test cases after it.
-    pub time_share: Option<f64>,
+    /// When the whole command must end ([`Host::now`]). Reaching it is a failure: a result
+    /// it cut short would depend on the machine.
+    pub deadline: Option<f64>,
     pub verbose: bool,
     /// `--xml-trace`: also write the buggy schedule's `.trace.xml`.
     pub xml_trace: bool,
@@ -141,32 +138,17 @@ pub struct CheckConfig {
 /// Distinct failures `snappea check` collects per test case without `--max-bugs`.
 pub const MAX_BUGS: usize = 3;
 
-/// Seconds the test cases of a `snappea check` share without `--timeout`.
-pub const SUITE_BUDGET: f64 = 10.0;
-
 /// How `snappea check` runs its test cases together, beyond how each one is checked.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SuiteConfig {
     /// Whether lint findings, coverage gaps and undetected mutants fail the check.
     pub gates: Gates,
-    /// Seconds all the selected test cases share (`None` with `--timeout`): each gets the
-    /// rest divided by the test cases left, as [`CheckConfig::time_share`].
-    pub budget: Option<f64>,
+    /// How hard the check searches: its test cases (see [`CheckConfig::search`]) and mutants.
+    pub effort: Effort,
     /// Seeds to check an expected-bug test case with, each expected to fail.
     pub expected_bug_seeds: Vec<u32>,
     /// Report every lint suppression, used or not.
     pub list_suppressions: bool,
-}
-
-impl Default for SuiteConfig {
-    fn default() -> SuiteConfig {
-        SuiteConfig {
-            gates: Gates::default(),
-            budget: Some(SUITE_BUDGET),
-            expected_bug_seeds: Vec::new(),
-            list_suppressions: false,
-        }
-    }
 }
 
 /// What a check does with what it finds.
@@ -196,7 +178,7 @@ pub struct Gates {
     pub coverage: Gate,
     /// Undetected mutants whose change a spec or another machine could see (default: deny).
     pub mutation: Gate,
-    /// Also fail on mutants that mutation testing left untested, e.g. at its time limit
+    /// Also fail on mutants that mutation testing left untested, e.g. at its effort limit
     /// (default: off). [`Gates::set`] turns it on with [`Gate::Deny`] for `mutation`.
     pub mutation_complete: bool,
     /// Also run the other mutants and report advisory lint findings, and fail on them
@@ -253,6 +235,7 @@ impl CheckConfig {
             strategy: StrategyKind::Random,
             strategy_bound: 0,
             iterations: 1,
+            search: SearchLimits::default(),
             workers: Some(1),
             seed: None,
             seed_artifact: None,
@@ -262,7 +245,7 @@ impl CheckConfig {
             fail_on_max_steps: false,
             liveness_threshold: None,
             timeout: None,
-            time_share: None,
+            deadline: None,
             verbose: false,
             xml_trace: false,
             inspection_trace: false,
@@ -277,16 +260,15 @@ impl CheckConfig {
         }
     }
 
-    /// Checks as `snappea check` does: its output layout, the automatic strategy until
-    /// coverage stops growing or [`SUITE_BUDGET`] seconds pass, coverage and driver
-    /// reports, up to [`MAX_BUGS`] failures, and `<IncludeProject>` paths resolved against
+    /// Checks as `snappea check` does: its output layout, the automatic strategy with
+    /// the limits of [`Effort::Medium`] and seed 1, coverage and driver reports, up to [`MAX_BUGS`] failures, and `<IncludeProject>` paths resolved against
     /// the including project file.
     pub fn snappea() -> CheckConfig {
         let mut cfg = CheckConfig {
             style: Style::Snappea,
-            // the automatic strategy has no schedule limit: without one a bug-free model
-            // with unbounded state would check forever
-            timeout: Some(SUITE_BUDGET as u32),
+            search: Effort::default().limits().test,
+            seed: Some(1),
+            workers: None,
             code_coverage: true,
             driver_limits: true,
             strategy: StrategyKind::Auto,
@@ -512,7 +494,7 @@ pub fn replay(
     opts.replay = Some(trace);
     opts.replay_bound_at_end = cfg.style == Style::Snappea && cfg.fail_on_max_steps;
     let start = host.now();
-    let (res, ..) = run_engine(host, loaded, tc, &opts, None, Some(1), false, None, None)?;
+    let (res, _) = run_engine(host, loaded, tc, &opts, None, Some(1), false, None)?;
     // `ReplayStrategy` reports a schedule it cannot follow with `Error.ReportAndExit`
     if let Some(e) = &res.replay_error {
         return Err(report_and_exit_hint(
@@ -573,6 +555,7 @@ pub(crate) fn engine_options(cfg: &CheckConfig, seed: u32) -> CheckerOptions {
         strategy: cfg.strategy,
         seed,
         iterations: cfg.iterations,
+        search: cfg.search,
         steps: cfg.steps,
         liveness_temperature_threshold: cfg.liveness_threshold,
         fail_on_max_steps: cfg.fail_on_max_steps,
@@ -594,41 +577,6 @@ pub(crate) fn engine_options(cfg: &CheckConfig, seed: u32) -> CheckerOptions {
         timed: cfg.timed,
         snappea_reports: cfg.style == Style::Snappea,
         ..CheckerOptions::default()
-    }
-}
-
-/// When a test case's coverage stopped growing, so its share of a time budget is better
-/// spent on the test cases after it: no schedule reached new coverage in the second half
-/// of the schedules so far, at least [`Plateau::MIN_SCHEDULES`] of them, after at least a
-/// quarter of its time. The rest of the time would mostly repeat what the search found.
-#[derive(Debug, Clone, Copy)]
-pub struct Plateau {
-    /// When the test case may stop, at the earliest.
-    pub not_before: f64,
-    /// The last schedule that reached new coverage.
-    pub last_novel: usize,
-}
-
-impl Plateau {
-    /// Fewest schedules before a test case can stop.
-    pub const MIN_SCHEDULES: usize = 200;
-
-    /// A plateau check for a test case that started at `start`, with `share` seconds.
-    pub fn new(start: f64, share: f64) -> Plateau {
-        Plateau { not_before: start + share / 4.0, last_novel: 0 }
-    }
-
-    /// Whether the test case can stop at `now`, after `schedules` schedules. Never while
-    /// an exhaustive search is `exhausting`: finishing it proves the test, and it gets
-    /// the rest of the test case's time to do so.
-    pub fn reached(&self, now: f64, schedules: usize, exhausting: bool) -> bool {
-        !exhausting && now >= self.not_before && Self::settled(schedules, self.last_novel)
-    }
-
-    /// Whether a search of `schedules` schedules settled: none reached new coverage after
-    /// `last_novel`, in the second half of at least [`Plateau::MIN_SCHEDULES`] of them.
-    pub fn settled(schedules: usize, last_novel: usize) -> bool {
-        schedules >= Self::MIN_SCHEDULES && schedules >= 2 * last_novel
     }
 }
 
@@ -667,54 +615,14 @@ impl MemoryGuard {
     }
 }
 
-/// Engine output on the console, with an optional deadline (`--timeout`) and progress.
+/// Engine output on the console, with an optional time limit and progress.
 struct ConsoleOut<'h> {
     host: &'h mut dyn Host,
     deadline: Option<f64>,
     progress: Option<Tracker>,
-    /// Stop once coverage stops growing.
-    plateau: Option<Plateau>,
-    /// Schedules finished, and whether the plateau stopped the search.
-    schedules: usize,
-    plateaued: bool,
-    /// The last schedule that reached new coverage, if any did.
-    last_novel: usize,
-    /// An exhaustive search is still under way.
-    exhausting: bool,
-    /// Collecting further failures after the first (see [`CheckerOptions::max_bugs`]):
-    /// when the check started, and when the first bug was found.
-    more_bugs: Option<(f64, Option<f64>)>,
     memory: MemoryGuard,
     /// Memory use stopped the search.
     memory_stop: Option<MemoryStop>,
-}
-
-/// Fewest seconds a test case searches for further failures after its first bug.
-pub const MORE_BUGS_MIN_SECONDS: f64 = 1.0;
-
-impl ConsoleOut<'_> {
-    /// Notes that a bug was found, starting the search for further failures.
-    fn bug_found(&mut self) {
-        if let Some((_, at @ None)) = self.more_bugs.as_mut() {
-            *at = Some(self.host.now());
-        }
-    }
-
-    /// Whether the search for further failures used its time: as long as finding the
-    /// first bug took, at least [`MORE_BUGS_MIN_SECONDS`]. The deadline still applies.
-    fn more_bugs_done(&self, now: f64) -> bool {
-        match self.more_bugs {
-            Some((start, Some(at))) => now >= at + (at - start).max(MORE_BUGS_MIN_SECONDS),
-            _ => false,
-        }
-    }
-
-    /// Sends a progress snapshot, if one is due, with these counts.
-    fn tick(&mut self, schedules: usize, bugs: usize) {
-        if let Some(t) = self.progress.as_mut() {
-            t.tick(self.host, |phase| set_counts(phase, schedules, bugs));
-        }
-    }
 }
 
 fn set_counts(phase: &mut Phase, schedules: usize, bugs: usize) {
@@ -733,43 +641,20 @@ impl Output for ConsoleOut<'_> {
         self.host.write(Stream::Out, s, Some(Color::Yellow));
         self.host.write(Stream::Out, "\n", None);
     }
-    fn schedule_novel(&mut self, schedule: usize) {
-        self.last_novel = self.last_novel.max(schedule);
-        if let Some(p) = self.plateau.as_mut() {
-            p.last_novel = p.last_novel.max(schedule);
+    fn progress(&mut self, schedules: usize, bugs: usize) {
+        if let Some(t) = self.progress.as_mut() {
+            t.tick(self.host, |phase| set_counts(phase, schedules, bugs));
         }
-    }
-    fn schedule_finished(&mut self, schedule: usize, bug: Option<&str>) {
-        // one worker: its schedules are numbered in order
-        self.schedules = self.schedules.max(schedule);
-        if bug.is_some() {
-            self.bug_found();
-        }
-        let bugs = match self.progress.as_ref().map(|t| &t.progress().phase) {
-            Some(Phase::Check { bugs, .. }) => bugs + usize::from(bug.is_some()),
-            _ => return,
-        };
-        self.tick(schedule, bugs);
     }
     fn cancelled(&mut self) -> bool {
-        let now = self.host.now();
-        if self.plateau.is_some_and(|p| p.reached(now, self.schedules, self.exhausting)) {
-            self.plateaued = true;
-        }
         if self.memory_stop.is_none() {
             self.memory_stop = self.memory.check(&*self.host);
         }
-        self.memory_stop.is_some()
-            || self.plateaued
-            || self.more_bugs_done(now)
-            || self.deadline.map(|d| now >= d).unwrap_or(false)
-    }
-    fn exhausting(&mut self, running: bool) {
-        self.exhausting = running;
+        self.memory_stop.is_some() || self.deadline.is_some_and(|d| self.host.now() >= d)
     }
 }
 
-/// Runs the engine on `tc` with up to `workers` workers (`None` = one per CPU core).
+/// Runs the engine on `tc` with up to `workers` threads (`None` = one per CPU core).
 #[allow(clippy::too_many_arguments)]
 fn run_engine(
     host: &mut dyn Host,
@@ -781,15 +666,13 @@ fn run_engine(
     code_coverage: bool,
     // where the test case sits in the run, and when its check started
     progress: Option<(Position, f64)>,
-    plateau: Option<Plateau>,
-) -> Result<(CheckResult, usize, bool, Option<MemoryStop>, usize), Exit> {
+) -> Result<(CheckResult, Option<MemoryStop>), Exit> {
     let prog = &loaded.analysis.program;
     let checker = if code_coverage { Checker::with_code_coverage(prog) } else { Checker::new(prog) };
     let opts = &CheckerOptions { assembly_name: loaded.sources.project_name.clone(), ..opts.clone() };
-    // a host without threads runs one worker
     let threads = host.threads();
-    let requested = threads.map_or(1, |t| workers.unwrap_or(t.available));
-    let workers = WorkerPool::workers_for(opts, requested);
+    // a host without threads has one
+    let workers = threads.map_or(1, |t| workers.unwrap_or(t.available));
     let progress = progress.map(|(pos, start)| {
         let phase = Phase::Check {
             test_case: tc.name.clone(),
@@ -798,125 +681,79 @@ fn run_engine(
             schedules: 0,
             schedule_limit: (opts.iterations > 0).then_some(opts.iterations),
             bugs: 0,
-            workers,
         };
         Tracker::new(phase, start, deadline.map(|d| d - start))
     });
-    let more_bugs = opts.collects_bugs().then(|| (host.now(), None));
-    let mut out = ConsoleOut {
-        host,
-        deadline,
-        progress,
-        plateau,
-        schedules: 0,
-        plateaued: false,
-        last_novel: 0,
-        exhausting: false,
-        more_bugs,
-        memory: MemoryGuard::default(),
-        memory_stop: None,
-    };
-    out.tick(0, 0);
-    let result = match threads {
-        Some(threads) if workers > 1 => run_workers(&checker, tc, opts, &WorkerPool::new(workers), threads, &mut out),
-        _ => checker.check(tc, opts, &mut out),
+    let mut out = ConsoleOut { host, deadline, progress, memory: MemoryGuard::default(), memory_stop: None };
+    out.progress(0, 0);
+    let result = match opts.upstream_feedback {
+        // upstream splits no search
+        true => checker.check(tc, opts, &mut out),
+        false => checker.search(tc, opts, threads, workers, &mut out),
     };
     if let (Some(t), Ok(r)) = (out.progress.as_mut(), result.as_ref()) {
-        let schedules = r.report.explored_fair_schedules + r.report.explored_unfair_schedules;
-        t.finish(out.host, |phase| set_counts(phase, schedules, r.report.num_bugs));
+        t.finish(out.host, |phase| set_counts(phase, r.report.explored(), r.report.num_bugs));
     }
-    let (plateaued, memory_stop, last_novel) = (out.plateaued, out.memory_stop, out.last_novel);
-    result.map(|r| (r, workers, plateaued, memory_stop, last_novel)).map_err(|e| report_and_exit(host, &e))
+    let memory_stop = out.memory_stop;
+    result.map(|r| (r, memory_stop)).map_err(|e| report_and_exit(host, &e))
 }
 
-/// A worker's output, sent to the thread that writes the console.
-enum Message {
-    Line(String),
-    Error(String),
-    Done(usize, Box<Result<Exploration, String>>),
+/// Why the search of a test case ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoppedBy {
+    /// It found a bug.
+    Bug,
+    /// It explored every schedule: there is no bug.
+    Proved,
+    /// New behavior stopped turning up.
+    Settled,
+    /// It did the work its effort level allows, and new behavior was still turning up or
+    /// an exhaustive search was not finished.
+    EffortLimit,
+    /// It explored every schedule, but could not decide whether a hot state can last.
+    LivenessUnverified,
+    /// It explored the schedules asked for.
+    ScheduleLimit,
+    /// The time limit. What it found depends on the machine.
+    Timeout,
+    /// Memory use neared the limit. What it found depends on the machine.
+    MemoryLimit,
 }
 
-struct WorkerOut<'a> {
-    tx: mpsc::Sender<Message>,
-    timed_out: &'a AtomicBool,
-    /// The last schedule of any worker that reached new coverage.
-    novel: &'a std::sync::atomic::AtomicUsize,
-    /// This worker's exhaustive search is still under way.
-    exhausting: &'a AtomicBool,
-}
-
-impl Output for WorkerOut<'_> {
-    fn line(&mut self, s: &str) {
-        let _ = self.tx.send(Message::Line(s.to_string()));
-    }
-    fn error(&mut self, s: &str) {
-        let _ = self.tx.send(Message::Error(s.to_string()));
-    }
-    fn schedule_novel(&mut self, schedule: usize) {
-        self.novel.fetch_max(schedule, Ordering::Relaxed);
-    }
-    fn cancelled(&mut self) -> bool {
-        self.timed_out.load(Ordering::Relaxed)
-    }
-    fn exhausting(&mut self, running: bool) {
-        self.exhausting.store(running, Ordering::Relaxed);
-    }
-}
-
-/// Explores `tc` with the workers of `pool`, each on its own thread with its own
-/// `Checker`; this thread writes their output and watches the deadline.
-fn run_workers(
-    checker: &Checker,
-    tc: &crate::sema::TestCase,
-    opts: &CheckerOptions,
-    pool: &WorkerPool,
-    threads: Threads,
-    out: &mut ConsoleOut,
-) -> Result<CheckResult, String> {
-    checker.announce(tc, opts, out)?;
-    out.line(&format!("... Checker is using {} workers.", pool.count()));
-    let (prog, code_coverage) = (checker.prog, !checker.code.probes.is_empty());
-    let timed_out = AtomicBool::new(false);
-    let novel = std::sync::atomic::AtomicUsize::new(0);
-    let exhausting: Vec<AtomicBool> = (0..pool.count()).map(|_| AtomicBool::new(false)).collect();
-    let (tx, rx) = mpsc::channel();
-    let jobs: Vec<Job<'_>> = (0..pool.count())
-        .map(|index| {
-            let tx = tx.clone();
-            let (timed_out, novel, exhausting) = (&timed_out, &novel, &exhausting[index]);
-            Box::new(move || {
-                let checker = if code_coverage { Checker::with_code_coverage(prog) } else { Checker::new(prog) };
-                let mut out = WorkerOut { tx, timed_out, novel, exhausting };
-                let part = checker.explore(tc, opts, pool, index, &mut out);
-                let _ = out.tx.send(Message::Done(index, Box::new(part)));
-            }) as Job<'_>
-        })
-        .collect();
-    drop(tx);
-    let mut parts: Vec<Option<Result<Exploration, String>>> = (0..pool.count()).map(|_| None).collect();
-    let mut main = || loop {
-        match rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(Message::Line(s)) => out.line(&s),
-            Ok(Message::Error(s)) => out.error(&s),
-            Ok(Message::Done(index, part)) => parts[index] = Some(*part),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+impl StoppedBy {
+    /// The name in JSON.
+    pub fn name(self) -> &'static str {
+        match self {
+            StoppedBy::Bug => "bug",
+            StoppedBy::Proved => "proved",
+            StoppedBy::Settled => "settled",
+            StoppedBy::EffortLimit => "effort_limit",
+            StoppedBy::LivenessUnverified => "liveness_unverified",
+            StoppedBy::ScheduleLimit => "schedule_limit",
+            StoppedBy::Timeout => "timeout",
+            StoppedBy::MemoryLimit => "memory_limit",
         }
-        out.tick(pool.started(), pool.bugs());
-        out.schedules = pool.started();
-        out.schedule_novel(novel.load(Ordering::Relaxed));
-        out.exhausting = exhausting.iter().any(|e| e.load(Ordering::Relaxed));
-        if pool.found_bug() {
-            out.bug_found();
+    }
+
+    /// The search was cut short where the machine, not the model, decided.
+    pub fn cut_short(self) -> bool {
+        matches!(self, StoppedBy::Timeout | StoppedBy::MemoryLimit)
+    }
+
+    fn of(res: &CheckResult, memory_stop: Option<MemoryStop>) -> StoppedBy {
+        match res.ended {
+            _ if res.report.num_bugs > 0 => StoppedBy::Bug,
+            _ if res.exhaustive.as_ref().is_some_and(|x| x.complete()) => StoppedBy::Proved,
+            Ended::Cancelled if memory_stop.is_some() => StoppedBy::MemoryLimit,
+            Ended::Cancelled => StoppedBy::Timeout,
+            Ended::Settled => StoppedBy::Settled,
+            Ended::CostLimit => StoppedBy::EffortLimit,
+            Ended::Finished if res.exhaustive.as_ref().is_some_and(|x| x.finished && x.liveness_unverified()) => {
+                StoppedBy::LivenessUnverified
+            }
+            Ended::Finished | Ended::Bugs => StoppedBy::ScheduleLimit,
         }
-        if !timed_out.load(Ordering::Relaxed) && out.cancelled() {
-            timed_out.store(true, Ordering::Relaxed);
-        }
-    };
-    (threads.run)(jobs, &mut main);
-    out.schedule_novel(novel.load(Ordering::Relaxed));
-    let parts = parts.into_iter().map(|p| p.expect("every worker reports")).collect::<Result<Vec<_>, String>>()?;
-    Ok(checker.finish(tc, opts, parts))
+    }
 }
 
 /// What checking one test case found.
@@ -929,28 +766,19 @@ pub struct CaseOutcome {
     pub bug_report: Option<String>,
     /// Schedules explored.
     pub schedules: usize,
-    /// Workers that explored them.
-    pub workers: usize,
-    /// The time limit stopped the exploration.
-    pub timed_out: bool,
-    /// It stopped before its time limit because coverage stopped growing (see [`Plateau`]).
-    pub plateaued: bool,
-    /// It stopped because memory use neared the limit (see [`MemoryGuard`]).
+    /// Why the search ended.
+    pub stopped_by: StoppedBy,
+    /// The memory use that stopped it (see [`MemoryGuard`]).
     pub memory_stop: Option<MemoryStop>,
-    /// No schedule reached new coverage in the second half of the search (see
-    /// [`Plateau::settled`]): more of the same search would mostly repeat what it found.
-    /// `None` when no schedule reported coverage, so there is nothing to judge by.
-    pub settled: Option<bool>,
     /// For an exhaustive search: whether every alternative was explored.
     pub exhaustive_finished: Option<bool>,
-    /// For an exhaustive search: the distinct states it reached (summed over workers, so
-    /// at least the true count) and its deepest schedule's choices. A search that reaches
+    /// For an exhaustive search: the distinct states it reached and its deepest schedule's choices. A search that reaches
     /// few more states than its depth explores little more than one run.
     pub exhaustive_states: Option<(usize, usize)>,
-    /// The exhaustive search was still running when time ran out: more time may finish
-    /// it. Its untried alternatives along the path it was exploring (summed over workers).
+    /// The exhaustive search was still running when the search ended: more effort may
+    /// finish it. Its untried alternatives along the paths it was exploring.
     pub exhaustive_unfinished: Option<usize>,
-    /// Why and when each auto worker abandoned exhaustive search.
+    /// Why and when each part of an auto search abandoned exhaustive search.
     pub auto_handoffs: Vec<crate::checker::exhaustive::AutoHandoff>,
     /// The test tracked time (clocks, latencies or `--timed`).
     pub time_tracked: bool,
@@ -1017,7 +845,7 @@ impl CaseOutcome {
 pub fn testing_process(host: &mut dyn Host, loaded: &Loaded, cfg: &CheckConfig) -> Result<CaseOutcome, Exit> {
     let process_start = host.now();
     let seed = match cfg.seed {
-        Some(s) => s, // + 673 * TestingProcessId: see `WorkerPool::worker_options`
+        Some(s) => s,
         None => host.random_seed(),
     };
     let tc = select_test_case(host, loaded, &cfg.test_case_name)?;
@@ -1034,12 +862,8 @@ pub fn testing_process(host: &mut dyn Host, loaded: &Loaded, cfg: &CheckConfig) 
         ));
     }
     let engine_start = host.now();
-    let deadline = match cfg.time_share {
-        Some(share) => Some(engine_start + share),
-        None => cfg.timeout.map(|t| engine_start + f64::from(t)),
-    };
-    let plateau = cfg.time_share.map(|share| Plateau::new(engine_start, share));
-    let (res, workers, plateaued, memory_stop, last_novel) = run_engine(
+    let deadline = cfg.timeout.map(|t| engine_start + f64::from(t)).into_iter().chain(cfg.deadline).reduce(f64::min);
+    let (res, memory_stop) = run_engine(
         host,
         loaded,
         &tc,
@@ -1048,19 +872,19 @@ pub fn testing_process(host: &mut dyn Host, loaded: &Loaded, cfg: &CheckConfig) 
         cfg.workers,
         cfg.code_coverage,
         cfg.progress.map(|p| (p, engine_start)),
-        plateau,
     )?;
     let engine_elapsed = host.now() - engine_start;
-    // collecting further failures ends by cancelling the search, which is no time-out
-    let collected = opts.collects_bugs() && res.report.num_bugs > 0;
-    let memory_stop = memory_stop.filter(|_| res.cancelled && !collected);
+    let stopped_by = StoppedBy::of(&res, memory_stop);
+    let memory_stop = memory_stop.filter(|_| stopped_by == StoppedBy::MemoryLimit);
     let snappea = cfg.style == Style::Snappea;
     match memory_stop {
         Some(m) if snappea => {
             host.out_line(&format!("... Checker stopped: memory use reached {} MB of {} MB.", m.used_mb, m.limit_mb))
         }
         // upstream has no such stop; its nearest message
-        _ if res.cancelled && !collected => host.out_line("... Checker timed out."),
+        _ if res.cancelled && !(opts.collects_bugs() && res.report.num_bugs > 0) => {
+            host.out_line("... Checker timed out.")
+        }
         _ => {}
     }
     let file = cfg.project_name.clone();
@@ -1070,7 +894,7 @@ pub fn testing_process(host: &mut dyn Host, loaded: &Loaded, cfg: &CheckConfig) 
     };
     if cfg.inspection_trace && snappea {
         let summary = serde_json::json!({
-            "total": res.report.explored_fair_schedules + res.report.explored_unfair_schedules,
+            "total": res.report.explored(),
             "bugs": res.report.num_bugs,
             "samples": res.schedule_samples.iter().map(|s| serde_json::json!({ "number": s.number, "outcome": s.outcome, "steps": s.steps, "trace": s.trace })).collect::<Vec<_>>(),
             "limit": 12,
@@ -1145,7 +969,7 @@ pub fn testing_process(host: &mut dyn Host, loaded: &Loaded, cfg: &CheckConfig) 
     let process_elapsed = host.now() - process_start;
     host.out_line(&res.report.text(&opts, "..."));
     if let Some(x) = &res.exhaustive {
-        let schedules = res.report.explored_fair_schedules + res.report.explored_unfair_schedules;
+        let schedules = res.report.explored();
         host.out_line(&x.text(schedules, opts.steps.unfair, "....."));
     }
     if !snappea {
@@ -1154,7 +978,7 @@ pub fn testing_process(host: &mut dyn Host, loaded: &Loaded, cfg: &CheckConfig) 
         let summary = format!(
             "bugs:{}\nschedules:{}\nmax_depth:{}\ntime_seconds:{}\nmemory_max_mb:{}",
             res.report.num_bugs,
-            res.report.explored_fair_schedules + res.report.explored_unfair_schedules,
+            res.report.explored(),
             res.report.max_fair_steps.unwrap_or(0),
             format_0_00(process_elapsed),
             format_0_00(host.max_memory_gb())
@@ -1181,14 +1005,9 @@ pub fn testing_process(host: &mut dyn Host, loaded: &Loaded, cfg: &CheckConfig) 
         test_case: tc.name.clone(),
         bugs: res.report.num_bugs,
         bug_report: res.report.bug_reports.first().cloned(),
-        schedules: res.report.explored_fair_schedules + res.report.explored_unfair_schedules,
-        workers,
-        timed_out: res.cancelled && !plateaued && !collected && memory_stop.is_none(),
-        plateaued: res.cancelled && plateaued && !collected && memory_stop.is_none(),
+        schedules: res.report.explored(),
+        stopped_by,
         memory_stop,
-        settled: (last_novel > 0).then(|| {
-            Plateau::settled(res.report.explored_fair_schedules + res.report.explored_unfair_schedules, last_novel)
-        }),
         exhaustive_finished: res.exhaustive.as_ref().map(|x| x.complete()),
         exhaustive_states: res.exhaustive.as_ref().map(|x| (x.distinct_states, x.max_depth)),
         exhaustive_unfinished: res
@@ -1299,16 +1118,4 @@ fn emit_traces(
         format_0_00(host.max_memory_gb())
     ));
     Ok(schedule_file)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn plateau_waits_for_an_exhaustive_search() {
-        let p = Plateau::new(0.0, 10.0);
-        assert!(p.reached(5.0, 1000, false));
-        assert!(!p.reached(5.0, 1000, true));
-    }
 }

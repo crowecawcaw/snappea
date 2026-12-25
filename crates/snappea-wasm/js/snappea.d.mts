@@ -11,7 +11,7 @@ export interface PResult {
 /** A snapshot of a running check (`snappea check --progress json` prints the same). */
 export type Progress = {
   elapsed: number;
-  /** Seconds, if the phase has a time limit. */
+  /** The command's `--timeout` in seconds, if it has one. */
   time_limit: number | null;
   /** The last snapshot of the phase. */
   done: boolean;
@@ -25,7 +25,6 @@ export type Progress = {
       schedules: number;
       schedule_limit: number | null;
       bugs: number;
-      workers: number;
     }
   | { phase: "mutation"; detected: number; mutants: number }
 );

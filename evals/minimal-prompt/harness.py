@@ -395,7 +395,7 @@ def grade_model(sub: Path) -> dict:
     p_files = [p for p in sub.rglob("*.p")] + [p for p in sub.rglob("*.pproj")]
     if not p_files:
         return {"p_files": 0}
-    r = run_in_sandbox(submission_files(sub), ["snappea", "check", "--json", "--timeout", "20s", "--mutation-timeout", "30s"], timeout=240)
+    r = run_in_sandbox(submission_files(sub), ["snappea", "check", "--json", "--effort", "medium"], timeout=240)
     summary = {"p_files": len([p for p in p_files if p.suffix == ".p"]), "exit_code": r["exit_code"]}
     try:
         data = json.loads(r["output"][r["output"].index("{"):])

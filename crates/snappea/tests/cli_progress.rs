@@ -99,10 +99,9 @@ fn json_progress_ends_with_the_reported_counts() {
             assert_eq!(last["done"], true, "{}", h.stderr);
             assert_eq!(last["schedules"], case["schedules"], "{}", h.stderr);
             assert_eq!(last["bugs"].as_u64().unwrap() > 0, case["result"] == "bug");
-            assert_eq!(last["workers"], case["workers"]);
             assert_eq!(last["test"], i + 1);
             assert_eq!(last["tests"], 2);
-            assert_eq!(last["time_limit"], 3.0);
+            assert!(last["time_limit"].as_f64().unwrap() <= 3.0, "what is left for the command: {last}");
             let counts: Vec<u64> = mine.iter().map(|l| l["schedules"].as_u64().unwrap()).collect();
             assert!(counts.windows(2).all(|w| w[0] <= w[1]), "{:?}", counts);
             assert_eq!(mine.iter().filter(|l| l["done"] == true).count(), 1);
@@ -115,28 +114,14 @@ fn json_progress_ends_with_the_reported_counts() {
 #[test]
 fn mutation_testing_reports_its_progress() {
     let mut h = host(false);
-    snappea(
-        &mut h,
-        &[
-            "check",
-            "mutation",
-            "tcFlips",
-            "--json",
-            "--progress",
-            "json",
-            "--timeout",
-            "1s",
-            "--mutation-timeout",
-            "2s",
-        ],
-    );
+    snappea(&mut h, &["check", "mutation", "tcFlips", "--json", "--progress", "json"]);
     let result: Value = serde_json::from_str(&h.stdout).unwrap();
     let mutation: Vec<Value> = json_lines(&h.stderr).into_iter().filter(|l| l["phase"] == "mutation").collect();
     let last = mutation.last().unwrap_or_else(|| panic!("no mutation progress: {}", h.stderr));
     assert_eq!(last["done"], true);
     assert_eq!(last["detected"], result["mutation"]["detected"]);
     assert_eq!(last["mutants"], result["mutation"]["mutants"]);
-    assert_eq!(last["time_limit"], 2.0);
+    assert_eq!(last["time_limit"], Value::Null);
 }
 
 /// Agents and scripts (stderr not a terminal, not in CI) see nothing on stderr, and
@@ -157,7 +142,7 @@ fn a_terminal_gets_a_status_line_that_is_cleared() {
     let mut h = host(false);
     h.stderr_terminal = true;
     snappea(&mut h, &["check", "tcFlips", "--no-mutation", "--timeout", "1s"]);
-    assert!(h.stderr.starts_with("\r\x1b[2KChecking tcFlips: 0 schedules, 0.0s of 1s"), "{:?}", h.stderr);
+    assert!(h.stderr.starts_with("\r\x1b[2KChecking tcFlips: 0 schedules, 0.0s of "), "{:?}", h.stderr);
     assert!(h.stderr.ends_with("\r\x1b[2K"), "{:?}", h.stderr);
     // --verbose logs every schedule instead
     snappea(&mut h, &["check", "tcFlips", "--no-mutation", "--timeout", "1s", "-v"]);
@@ -172,8 +157,8 @@ fn ci_gets_a_line_every_30_seconds() {
     let lines: Vec<&str> = h.stderr.lines().collect();
     // the search may end before the time limit; it shows no line before 30s
     let elapsed = seen().iter().filter_map(|p| p.done.then_some(p.elapsed)).next().unwrap();
-    assert_eq!(lines.len(), (elapsed / 30.0) as usize, "{:?}", h.stderr);
-    assert!(!lines.is_empty(), "the check ended after {}s", elapsed);
+    // a line comes with the round of the search that ends after it is due
+    assert!((1..=(elapsed / 30.0) as usize).contains(&lines.len()), "in {}s: {:?}", elapsed, h.stderr);
     for l in lines {
         assert!(l.starts_with("Checking tcFlips: "), "{}", l);
     }

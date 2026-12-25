@@ -5,25 +5,27 @@
 //! A mutant runs only the test cases that ran the code it changes, smallest first: the
 //! test cases whose unchanged search was complete in the fewest schedules, then the rest.
 //! The schedules are explored in rounds: each round gives every mutant still undetected
-//! one turn of [`TURN`] schedules on the next of its test cases, so when the time limit
+//! one turn of [`TURN`] schedules on the next of its test cases, so when the effort limit
 //! stops the run, every mutant has had about the same share. The first phase gives each
 //! mutant one turn per test case; the second gives the undetected ones more, up to a
 //! [`budget`] per test case learned from how many schedules the first phase's detections
 //! needed. A test case whose unchanged search was complete in at most [`EXACT`] schedules
 //! gets one turn of up to [`SCHEDULES`]: enough for the mutant's search to complete too,
-//! which makes its verdict there exact. With several workers there is no wait at
-//! the end of a round: a free worker takes the next turn of the mutant with the fewest
-//! turns, so one slow turn holds up only its own mutant. A mutant's turns depend only on its own
-//! results and a fixed seed, so its verdict for a given number of turns does not depend
-//! on the machine; the time limit only decides how many turns it gets.
+//! which makes its verdict there exact.
+//!
+//! The report does not depend on the machine or the number of workers. A mutant's turns
+//! depend only on its own results and a fixed seed, so a free worker can take a mutant's
+//! next turn before the round is over. The results count in the order of the rounds, and
+//! the effort limit is on their counted cost (see [`crate::checker::effort`]): turns that
+//! ran past it are dropped.
 //!
 //! A mutant inside a coarse one (see [`mutation::parents`]) gets only its first, short
 //! turns until a test case detects the coarse mutant, and the rest of its budget only
 //! after every other mutant had its own. When no test case detects the coarse mutant, no
 //! test case notices the code it removes at all: that is the gap to close first, and
 //! the undetected mutants inside it are reported with it ([`Verdict::Subsumed`]). So when
-//! the time limit stops a run, what it cut is the confirmation of mutants inside a gap
-//! already found, which is most of what mutation testing costs; given the time, every
+//! the effort limit stops a run, what it cut is the confirmation of mutants inside a gap
+//! already found, which is most of what mutation testing costs; given the effort, every
 //! mutant gets the same budget as without coarse mutants.
 //!
 //! A mutant that keeps the model from finishing, so that nearly every schedule runs to
@@ -32,7 +34,7 @@
 //! that breaks the model this badly is not the gap mutation testing looks for, and
 //! running it to the end is what makes mutation testing slow.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -41,13 +43,14 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::checker::code_coverage::Hits;
+use crate::checker::effort::{compile_cost, EffortLimits, SearchLimits};
 use crate::checker::engine::{Checker, CheckerOptions, Output};
 use crate::checker::mutation::{self, Mutant};
 use crate::checker::mutation_screen::MutationScreen;
 use crate::checker::strategy::StrategyKind;
-use crate::driver::check::{engine_options, CheckConfig};
+use crate::driver::check::{engine_options, CheckConfig, StoppedBy};
 use crate::driver::progress::{Phase, Tracker};
-use crate::host::{Host, Job};
+use crate::host::{Host, Job, Threads};
 use crate::sema::{Program, TestCase};
 
 /// Most schedules a mutant gets on each test case that runs its code; the learned budget
@@ -81,8 +84,14 @@ pub fn runaway(hits: usize, schedules: usize, leading: usize, baseline: f64) -> 
     if baseline > 0.4 {
         return false;
     }
-    let row = leading >= 2 && baseline.powi(leading as i32) < 0.01;
+    let row = leading >= 2 && chance_of_row(baseline, leading) < 0.01;
     row || (schedules >= RUNAWAY_SAMPLE && hits * 10 >= schedules * 9)
+}
+
+/// `share` to the power of `leading`. Not `powi`, whose rounding depends on the platform.
+fn chance_of_row(share: f64, leading: usize) -> f64 {
+    // below 0.4 it is negligible long before this many
+    std::iter::repeat_n(share, leading.min(64)).product()
 }
 
 /// How many times the longest schedule of the unchanged model that ended a mutant's
@@ -151,9 +160,9 @@ pub enum Verdict {
         /// reaches a state where it matters.
         unchanged: bool,
     },
-    /// The time limit came before its first turn.
+    /// The effort or time limit came before its first turn.
     NotTested,
-    /// No test case detected it, but the time limit stopped it before a test case whose
+    /// No test case detected it, but that limit stopped it before a test case whose
     /// search was incomplete got its budget: it has no verdict yet, and is not counted as
     /// undetected.
     UnderSearched { tests: Vec<String>, schedules: usize },
@@ -187,14 +196,11 @@ pub struct Report {
     /// Different event handling behind suppressed goto mutations; advisory only.
     pub suppression_advisories: Vec<Value>,
     pub seconds: f64,
-    pub time_limit_reached: bool,
+    /// The effort or time limit, if it stopped the run.
+    pub stopped_by: Option<StoppedBy>,
     /// Schedules each undetected mutant could get on each test case (see [`budget`]).
     pub budget: usize,
-    /// Undetected mutants got up to [`SCHEDULES`] on each test case (`check mutation`), not
-    /// only the learned budget.
-    pub deepened: bool,
     pub reused_turns: usize,
-    pub first_pass_seconds: f64,
     pub first_pass_schedules: usize,
     pub first_pass_detections: usize,
     /// Mutants of code no passing test case ran, so none could detect them: not run.
@@ -230,7 +236,7 @@ impl Report {
         self.count(|v| *v == Verdict::NotTested)
     }
 
-    /// Mutants the time limit stopped before their budget (see [`Verdict::UnderSearched`]).
+    /// Mutants the effort or time limit stopped before their budget (see [`Verdict::UnderSearched`]).
     pub fn under_searched(&self) -> usize {
         self.count(|v| matches!(v, Verdict::UnderSearched { .. }))
     }
@@ -240,7 +246,7 @@ impl Report {
         self.count(|v| matches!(v, Verdict::Failed { .. }))
     }
 
-    /// Whether some mutant of the code the passing test cases ran has no verdict: the time
+    /// Whether some mutant of the code the passing test cases ran has no verdict: a
     /// limit stopped it, or the checker could not run it. Mutants of code no test case ran
     /// ([`Report::unreached`]) are counted apart.
     pub fn incomplete(&self) -> bool {
@@ -277,7 +283,7 @@ impl Report {
     }
 
     /// Every undetected mutant ran, changed a value, and had an incomplete search, so a
-    /// deeper search than the quick check's may still detect it (see [`Report::deepened`]).
+    /// deeper search may still detect it.
     fn deeper_search_may_detect(&self) -> bool {
         let mut any = false;
         let all = self.mutants.iter().zip(&self.verdicts).all(|(m, v)| match v {
@@ -288,7 +294,7 @@ impl Report {
             }
             _ => true,
         });
-        any && all && !self.deepened
+        any && all
     }
 
     /// The mutants no test case detected, by file and line.
@@ -520,7 +526,8 @@ impl Report {
             .collect();
         if !short.is_empty() {
             out.push(format!(
-                "Not fully tested: the time limit stopped these mutants before {} schedules per test case, before any test case failed (they do not fail the check):",
+                "Not fully tested: the {} limit stopped these mutants before {} schedules per test case, before any test case failed (they are not counted as undetected):",
+                if self.stopped_by == Some(StoppedBy::Timeout) { "time" } else { "effort" },
                 self.budget
             ));
             for (m, schedules) in short.iter().take(shown) {
@@ -570,7 +577,7 @@ impl Report {
             }
             out.push("  hint: add a test case or scenario that runs this code (`snappea check` lists the code no test case covers), remove code that cannot run, or mark it with `allow coverage` and a reason.".into());
         }
-        if self.time_limit_reached {
+        if self.stopped_by.is_some() {
             let (n, short) = (self.not_tested(), self.under_searched());
             let mut what = Vec::new();
             if short > 0 {
@@ -580,10 +587,7 @@ impl Report {
                 what.push(format!("{} mutant{} not tested", n, plural(n)));
             }
             if !what.is_empty() {
-                out.push(format!(
-                    "Mutation testing reached its time limit: {}. Raise --mutation-timeout to test them before adding assertions or suppressions.",
-                    what.join(", ")
-                ));
+                out.push(format!("Mutation testing stopped at its limit: {}.", what.join(", ")));
             }
         }
         out
@@ -743,11 +747,10 @@ impl Report {
                 "mutants": n,
             })).collect::<Vec<_>>(),
             "complete": !self.incomplete(),
-            "time_limit_reached": self.time_limit_reached,
+            "stopped_by": self.stopped_by.map(StoppedBy::name),
             "schedules_per_mutant": self.budget,
             "deeper_search_may_detect": self.deeper_search_may_detect(),
             "reused_turns": self.reused_turns,
-            "first_pass_seconds": (self.first_pass_seconds * 1000.0).round() / 1000.0,
             "first_pass_schedules": self.first_pass_schedules,
             "first_pass_detections": self.first_pass_detections,
             "seconds": (self.seconds * 1000.0).round() / 1000.0,
@@ -756,12 +759,10 @@ impl Report {
 }
 
 /// Runs the passing test cases `passed` (each with the code it ran) against the mutants
-/// of the code they ran, for at most `time_limit` seconds. `suppressed` lists the code
+/// of the code they ran, as far as `limits` allow. `suppressed` lists the code
 /// suppression comments exclude, with the ID each allows (see
 /// [`snappea_lint::Linter::mutation_suppressions`]); `coverage_allowed`, the code `allow coverage`
-/// comments say need not run, whose mutants are not reported as unreached. With `deepen`, once every mutant had its
-/// [`budget`], the undetected ones get more turns, up to [`SCHEDULES`], until the time
-/// limit: a deeper search for a CI gate, where a quick check stops at the budget.
+/// comments say need not run, whose mutants are not reported as unreached.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     host: &mut dyn Host,
@@ -772,12 +773,11 @@ pub fn run(
     coverage_allowed: &[(crate::syntax::Span, String)],
     drivers: &[bool],
     unread: &[mutation::UnreadField],
-    time_limit: f64,
-    deepen: bool,
+    limits: EffortLimits,
     strict: bool,
 ) -> Report {
     let start = host.now();
-    let deadline = start + time_limit;
+    let deadline = cfg.deadline.unwrap_or(f64::INFINITY);
     let tests: Vec<TestCase> = passed.iter().map(|(tc, _)| tc.clone()).collect();
     let base = Checker::with_code_coverage(prog);
     let funs = mutation::mutable_funs(prog, &tests, drivers);
@@ -868,13 +868,14 @@ pub fn run(
     let mut order: Vec<usize> = (0..mutants.len()).collect();
     order.sort_by_cached_key(|&i| {
         let m = &mutants[i];
-        let mut h = rustc_hash::FxHasher::default();
+        let mut h = crate::checker::statehash::StableHasher::new();
         (&m.file, m.line, &m.description).hash(&mut h);
         (h.finish(), i)
     });
     let opts = CheckerOptions {
         strategy: StrategyKind::Auto,
         iterations: TURN,
+        search: SearchLimits::default(),
         json_trace: false,
         xml_trace: false,
         inspection_trace: false,
@@ -896,83 +897,47 @@ pub fn run(
     }
     let shared: Vec<_> = keys.iter().map(|key| duplicates.contains(key).then_some(key.as_str())).collect();
     let cache = std::sync::Mutex::new(BTreeMap::new());
-    let hits = std::sync::atomic::AtomicUsize::new(0);
+    let threads = host.threads().map(|t| (t, cfg.workers.unwrap_or(t.available))).filter(|(_, n)| *n > 1);
+    // the test cases that run a mutant's code
+    let probed: Vec<usize> = (0..passed.len())
+        .filter(|t| states.iter().any(|s| !s.suppressed && s.equivalent.is_none() && s.covering.contains(t)))
+        .collect();
+    // all probes together at a small share of the cost
+    let exact_cost = limits.mutation_cost / 10 / probed.len().max(1) as u64;
+    let probes = on_threads(host, threads, deadline, prog, probed.len(), &|checker, i, out| {
+        Probe::new(checker, &passed[probed[i]].0, &opts, exact_cost, out)
+    });
+    let probes_cost = probes.iter().flatten().map(|p| p.cost).sum();
     // Baseline bound-hit rate and step limits for each test case.
     let mut baseline = vec![1.0; passed.len()];
     let mut test_opts = vec![opts.clone(); passed.len()];
     // schedules of each test case's complete search without a change, if it completed
     let mut size: Vec<Option<usize>> = vec![None; passed.len()];
-    for t in 0..passed.len() {
-        if states.iter().any(|s| !s.suppressed && s.equivalent.is_none() && s.covering.contains(&t)) {
-            let mut out = Watch::new(Box::new(Deadline { host: &*host, deadline }), 1.0);
-            let Ok(res) = base.check_mutation(&passed[t].0, &opts, &mut out) else { continue };
-            if res.cancelled || out.schedules == 0 {
-                continue;
-            }
-            baseline[t] = out.hits as f64 / out.schedules as f64;
-            let fair = step_cap(out.longest, opts.steps.fair);
-            // a liveness spec may stay hot for the same share of the shorter bound
-            let hot = opts.liveness_temperature_threshold.map(|n| n * fair / opts.steps.fair.max(1));
-            let capped = CheckerOptions {
-                limits: crate::checker::runtime::RunLimits {
-                    max_work_per_step: work_cap(res.report.max_step_work, opts.limits.max_work_per_step),
-                    max_machines: res.report.max_machines.max(1) * STEP_FACTOR,
-                    max_inbox: res.report.max_inbox.max(1) * STEP_FACTOR,
-                },
-                steps: crate::checker::runtime::StepBounds {
-                    unfair: step_cap(out.longest, opts.steps.unfair),
-                    fair,
-                    ..opts.steps
-                },
-                liveness_temperature_threshold: hot,
-                ..opts.clone()
-            };
-            // only if the unchanged model still passes with it, so a liveness spec is not
-            // reported only because it may stay hot for less long
-            let mut out = Deadline { host: &*host, deadline };
-            let complete = |r: &crate::checker::engine::CheckResult| {
-                (!r.cancelled && r.report.num_bugs == 0 && r.exhaustive.as_ref().is_some_and(|x| x.complete()))
-                    .then(|| r.report.explored_fair_schedules + r.report.explored_unfair_schedules)
-            };
-            let Ok(r) = base.check_mutation(&passed[t].0, &capped, &mut out) else { continue };
-            if r.cancelled || r.report.num_bugs > 0 {
-                continue;
-            }
-            size[t] = complete(&r);
-            test_opts[t] = capped;
-            // whether a search longer than a turn completes, in a small share of the time
-            if size[t].is_none() {
-                let mut out = Deadline { host: &*host, deadline: deadline.min(host.now() + time_limit / 20.0) };
-                let exact = CheckerOptions { iterations: EXACT, ..test_opts[t].clone() };
-                size[t] = base.check_mutation(&passed[t].0, &exact, &mut out).ok().and_then(|r| complete(&r));
-            }
-        }
+    for (t, probe) in probed.into_iter().zip(probes) {
+        let Some(probe) = probe else { continue };
+        baseline[t] = probe.baseline;
+        size[t] = probe.size;
+        test_opts[t] = probe.opts;
     }
     // smallest searches first: they are cheap, and often enough to detect a mutant
     for s in &mut states {
         s.covering.sort_by_key(|&t| (size[t].is_none(), size[t], t));
         s.exact = s.covering.iter().map(|&t| size[t].is_some_and(|n| n <= EXACT)).collect();
     }
-    let threads = host.threads();
-    let mut time_limit_reached = false;
     let testable = states.iter().filter(|s| !s.suppressed && s.equivalent.is_none()).count();
-    let mut progress =
-        cfg.progress.map(|_| Tracker::new(Phase::Mutation { detected: 0, mutants: testable }, start, Some(time_limit)));
-    let mut detected = 0;
+    let mut progress = cfg.progress.map(|_| {
+        Tracker::new(Phase::Mutation { detected: 0, mutants: testable }, start, cfg.deadline.map(|d| d - start))
+    });
     if let Some(t) = progress.as_mut() {
         t.tick(host, |_| {});
     }
     let covering: Vec<Vec<usize>> = states.iter().map(|s| s.covering.clone()).collect();
-    let first_pass_schedules = std::sync::atomic::AtomicUsize::new(0);
     let mut first_pass_detections = 0;
-    let mut first_pass_seconds = 0.0;
     // If the original exhaustive search fits in a short turn, go straight to it.
     let screen_tests: Vec<_> = size.iter().map(|n| n.is_none_or(|n| n > FIRST_TURN)).collect();
     let mut job = Mutants {
         screen_tests: &screen_tests,
         screen: !opts.timed && opts.latency.is_none() && matches!(crate::checker::time::declares_time(prog), Ok(false)),
-        first_pass_schedules: &first_pass_schedules,
-        hits: &hits,
         cache: &cache,
         shared: &shared,
         prog,
@@ -983,11 +948,22 @@ pub fn run(
         opts: &test_opts,
         baseline: &baseline,
     };
-    let pending = states.iter().filter(|s| s.next_turn(0).is_some()).count();
-    let workers = threads.map_or(1, |t| cfg.workers.unwrap_or(t.available)).clamp(1, pending.max(1));
+    let mut ledger = Ledger {
+        states,
+        cost: probes_cost,
+        max_cost: limits.mutation_cost,
+        detected: 0,
+        reused_turns: 0,
+        screened_schedules: 0,
+        counted: BTreeSet::new(),
+    };
+    let mut stopped_by = None;
+    let pending = ledger.states.iter().filter(|s| s.next_turn(0).is_some()).count();
+    let threads = threads.map(|(t, n)| (t, n.min(pending))).filter(|(_, n)| *n > 1);
     // first one turn on each covering test case; then more turns up to a budget learned
     // from how many schedules the detected mutants needed, first for the mutants not
-    // waiting for a coarse one, then for all; then (`deepen`) up to the most
+    // waiting for a coarse one, then for all; then up to the effort's
+    // `mutant_schedules`
     let mut standard = 0;
     let can_screen = job.screen && screen_tests.contains(&true);
     #[derive(Clone, Copy, PartialEq)]
@@ -1000,55 +976,45 @@ pub fn run(
     }
     use SearchPhase::*;
     for phase in [Screen, FirstTurns, LearnedBudget, ReleaseChildren, Deepen] {
-        if phase == Deepen && !deepen {
-            break;
+        if phase == Deepen {
+            if limits.mutant_schedules <= standard {
+                break;
+            }
+            ledger.max_cost = ledger.max_cost.min(ledger.cost + limits.deepen_cost);
         }
         job.screen = phase == Screen;
         if job.screen && !can_screen {
             continue;
         }
         if phase == ReleaseChildren {
-            for s in &mut states {
+            for s in &mut ledger.states {
                 s.blocked = false;
             }
         }
         if phase == LearnedBudget {
-            standard = learned_budget(&states, &mutants);
+            standard = learned_budget(&ledger.states, &mutants);
         }
-        let max_schedules = if phase == Deepen { SCHEDULES } else { standard };
-        let phase_start = host.now();
-        let stopped = match threads {
-            Some(threads) if workers > 1 => job.run_threads(
-                host,
-                threads,
-                workers,
-                deadline,
-                max_schedules,
-                &order,
-                &mut states,
-                &mut progress,
-                &mut detected,
-            ),
-            _ => job.run_rounds(host, deadline, max_schedules, &order, &mut states, &mut progress, &mut detected),
-        };
+        let max_schedules = if phase == Deepen { limits.mutant_schedules } else { standard };
+        let stopped = job.run(host, threads, deadline, max_schedules, &order, &mut ledger, &mut progress);
         if job.screen {
-            first_pass_seconds = host.now() - phase_start;
-            first_pass_detections = detected;
+            first_pass_detections = ledger.detected;
         }
-        if stopped {
+        if let Some(stop) = stopped {
             // deepening is optional: the limit matters only to a mutant still short of the budget
             if matches!(phase, Screen | FirstTurns) {
-                standard = learned_budget(&states, &mutants);
+                standard = learned_budget(&ledger.states, &mutants);
             }
-            time_limit_reached = phase != Deepen || states.iter().any(|s| s.next_turn(standard).is_some());
+            let short = phase != Deepen || ledger.states.iter().any(|s| s.next_turn(standard).is_some());
+            stopped_by = (short || stop == StoppedBy::Timeout).then_some(stop);
             break;
         }
     }
     if standard == 0 {
-        // the time limit stopped the first phase: the budget the rest would have had
-        standard = learned_budget(&states, &mutants);
+        // the limit stopped the first phase: the budget the rest would have had
+        standard = learned_budget(&ledger.states, &mutants);
     }
-    let mut verdicts = verdicts(&states, &parent, passed, standard, time_limit_reached);
+    let Ledger { states, reused_turns, screened_schedules, .. } = ledger;
+    let mut verdicts = verdicts(&states, &parent, passed, standard, stopped_by.is_some());
     for ((m, v), s) in mutants.iter().zip(&mut verdicts).zip(&states) {
         if let (Verdict::LikelyEquivalent { accept, suppression, .. }, Some((_, reason))) = (v, &s.fault) {
             (*suppression, *accept) = acceptance(prog, m, reason);
@@ -1067,18 +1033,16 @@ pub fn run(
         mutants,
         verdicts,
         seconds: host.now() - start,
-        time_limit_reached,
+        stopped_by,
         budget: standard,
-        deepened: deepen,
-        reused_turns: hits.load(Ordering::Relaxed),
-        first_pass_schedules: first_pass_schedules.load(Ordering::Relaxed),
+        reused_turns,
+        first_pass_schedules: screened_schedules,
         first_pass_detections,
-        first_pass_seconds,
         unreached,
         strict,
         groups: Vec::new(),
     };
-    if !time_limit_reached {
+    if stopped_by.is_none() {
         let failing = report.failing();
         let candidates: Vec<(usize, &[String])> = failing
             .iter()
@@ -1087,9 +1051,20 @@ pub fn run(
                 _ => None,
             })
             .collect();
-        let groups =
-            super::mutation_groups::group(&*host, deadline, prog, &report.mutants, &candidates, passed, &test_opts);
+        let groups = super::mutation_groups::group(
+            &*host,
+            deadline,
+            limits.mutation_cost / 10,
+            prog,
+            &report.mutants,
+            &candidates,
+            passed,
+            &test_opts,
+        );
         report.groups = groups;
+        if host.now() >= deadline {
+            report.stopped_by = Some(StoppedBy::Timeout);
+        }
         report.seconds = host.now() - start;
     }
     if let Some(t) = progress.as_mut() {
@@ -1153,16 +1128,16 @@ fn acceptance(prog: &Program, m: &Mutant, reason: &str) -> (String, String) {
 
 /// The verdict of each mutant, given the coarse mutant around each (`parent`): an
 /// undetected mutant whose coarse mutant is undetected too is [`Verdict::Subsumed`] by
-/// the outermost of the undetected coarse mutants around it. When the time limit was
-/// reached, an undetected mutant short of `budget` is [`Verdict::UnderSearched`].
+/// the outermost of the undetected coarse mutants around it. When a limit stopped
+/// the run, an undetected mutant short of `budget` is [`Verdict::UnderSearched`].
 fn verdicts(
     states: &[State],
     parent: &[Option<usize>],
     passed: &[(TestCase, Hits)],
     budget: usize,
-    time_limit_reached: bool,
+    stopped: bool,
 ) -> Vec<Verdict> {
-    let own: Vec<Verdict> = states.iter().map(|s| s.verdict(passed, budget, time_limit_reached)).collect();
+    let own: Vec<Verdict> = states.iter().map(|s| s.verdict(passed, budget, stopped)).collect();
     let mut out = own.clone();
     for (i, v) in own.iter().enumerate() {
         let Verdict::Undetected { schedules, search_complete, unchanged, .. } = v else { continue };
@@ -1196,7 +1171,7 @@ fn report_detected(host: &mut dyn Host, progress: &mut Option<Tracker>, detected
 }
 
 /// Where a mutant is in its rounds.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct State {
     /// Covering tests visited by the preliminary random screen.
     screened: usize,
@@ -1246,7 +1221,7 @@ struct State {
 
 /// One turn: which of the covering test cases (an index into [`State::covering`]), how
 /// many times it ran before, and how many schedules it runs.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Turn {
     test: usize,
     visit: u32,
@@ -1269,6 +1244,8 @@ struct TurnResult {
     /// telling whether the model can repeat it forever: the mutant may loop without
     /// progress, which only fair schedules check, so its next turns there run them.
     live_cycles: bool,
+    /// What it cost (see [`crate::checker::effort`]).
+    cost: u64,
 }
 
 impl State {
@@ -1355,7 +1332,7 @@ impl State {
         (0..self.covering.len()).any(|i| !self.complete[i] && self.planned[i] < budget)
     }
 
-    fn verdict(&self, passed: &[(TestCase, Hits)], budget: usize, time_limit_reached: bool) -> Verdict {
+    fn verdict(&self, passed: &[(TestCase, Hits)], budget: usize, stopped: bool) -> Verdict {
         if self.suppressed {
             return Verdict::Suppressed;
         }
@@ -1386,7 +1363,7 @@ impl State {
         }
         let search_complete = self.complete.iter().all(|c| *c);
         // no verdict yet: a deeper search may still detect it
-        if time_limit_reached && !search_complete && self.short(budget) {
+        if stopped && !search_complete && self.short(budget) {
             return Verdict::UnderSearched { tests: names(&self.ran), schedules: self.schedules };
         }
         if let Some((why, _)) = &self.fault {
@@ -1402,16 +1379,30 @@ impl State {
     }
 }
 
-type SharedTurns<'a> = std::sync::Mutex<BTreeMap<(&'a str, usize, u32, usize, bool), TurnResult>>;
+/// What makes two turns the same search: the mutant's code, test case, visit, schedules
+/// and fairness.
+type TurnKey<'a> = (&'a str, usize, u32, usize, bool);
+type SharedTurns<'a> = std::sync::Mutex<BTreeMap<TurnKey<'a>, TurnResult>>;
+
+/// What counts of the turns taken: their results, in the order of the rounds.
+struct Ledger<'a> {
+    states: Vec<State>,
+    cost: u64,
+    max_cost: u64,
+    detected: usize,
+    /// Turns that repeated one already counted.
+    reused_turns: usize,
+    /// Schedules of the preliminary screen.
+    screened_schedules: usize,
+    counted: BTreeSet<TurnKey<'a>>,
+}
 
 #[derive(Clone, Copy)]
 struct Mutants<'a> {
     screen_tests: &'a [bool],
     screen: bool,
-    first_pass_schedules: &'a std::sync::atomic::AtomicUsize,
     cache: &'a SharedTurns<'a>,
     shared: &'a [Option<&'a str>],
-    hits: &'a std::sync::atomic::AtomicUsize,
     prog: &'a Program,
     mutants: &'a [Mutant],
     /// The test cases that ran each mutant's code (see [`State::covering`]).
@@ -1425,7 +1416,7 @@ struct Mutants<'a> {
     baseline: &'a [f64],
 }
 
-impl Mutants<'_> {
+impl<'a> Mutants<'a> {
     fn next(&self, i: usize, state: &State, budget: usize) -> Option<Turn> {
         if !self.screen {
             return state.next_turn(budget);
@@ -1461,45 +1452,113 @@ impl Mutants<'_> {
         }
     }
 
-    /// Takes the turns of every mutant in rounds on this thread, in `order` each round,
-    /// until each is done (see [`State::next_turn`]) or `deadline`, recording them in
-    /// `states`; returns whether the deadline stopped it. Counts the mutants detected in
-    /// `detected`.
+    /// Takes the turns of every mutant in rounds, in `order` each round, until each is done
+    /// (see [`State::next_turn`]) and counted in `ledger`; the limit that stopped it, if
+    /// one did.
     #[allow(clippy::too_many_arguments)]
-    fn run_rounds(
+    fn run(
         &self,
         host: &mut dyn Host,
+        threads: Option<(Threads, usize)>,
         deadline: f64,
         budget: usize,
         order: &[usize],
-        states: &mut [State],
+        ledger: &mut Ledger<'a>,
         progress: &mut Option<Tracker>,
-        detected: &mut usize,
-    ) -> bool {
-        let mut screen = None;
+    ) -> Option<StoppedBy> {
+        let Some((threads, workers)) = threads else {
+            let mut screen = None;
+            return self.count(host, budget, order, ledger, progress, &mut |host, i, turn| {
+                self.turn(i, &turn, &mut screen, &mut Deadline { host, deadline })
+            });
+        };
+        let mut ahead = Ahead::new(self, budget, order, ledger.states.clone());
+        let (tx, rx) = mpsc::channel::<(usize, Turn, TurnResult)>();
+        let queue = &Queue::default();
+        ahead.start(queue);
+        let jobs: Vec<Job<'_>> = (0..workers)
+            .map(|_| {
+                let tx = tx.clone();
+                Box::new(move || {
+                    let mut screen = None;
+                    work(queue, &tx, &mut |i, turn| self.turn(i, turn, &mut screen, &mut Flag(&queue.closed)));
+                }) as Job<'_>
+            })
+            .collect();
+        drop(tx);
+        let mut stopped = None;
+        (threads.run)(jobs, &mut || {
+            // also when counting panics: the workers wait for more turns
+            let _close = Close(queue);
+            stopped = self.count(host, budget, order, ledger, progress, &mut |host, i, turn| loop {
+                if let Some((taken, r)) = ahead.done[i].pop_front() {
+                    debug_assert_eq!(taken, turn, "a mutant's turns depend only on its own results");
+                    return Some(r);
+                }
+                match rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok((i, turn, r)) => ahead.finished(queue, i, turn, r),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    // a worker panicked
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                }
+                if host.now() >= deadline {
+                    return None;
+                }
+            });
+        });
+        stopped
+    }
+
+    /// The turns of a round, given the results of the rounds before.
+    fn round(&self, order: &[usize], states: &[State], budget: usize) -> Vec<(usize, Turn)> {
+        let mut round: Vec<(usize, Turn)> =
+            order.iter().filter_map(|&i| self.next(i, &states[i], budget).map(|t| (i, t))).collect();
+        if self.screen {
+            // a worker keeps one test's baseline checkpoints at a time
+            round.sort_by_key(|(i, turn)| self.covering[*i][turn.test]);
+        }
+        round
+    }
+
+    /// Counts the results of the turns, which `take` gets (`None` at the deadline), in the
+    /// order of the rounds.
+    fn count(
+        &self,
+        host: &mut dyn Host,
+        budget: usize,
+        order: &[usize],
+        ledger: &mut Ledger<'a>,
+        progress: &mut Option<Tracker>,
+        take: &mut dyn FnMut(&dyn Host, usize, Turn) -> Option<TurnResult>,
+    ) -> Option<StoppedBy> {
         loop {
-            let mut round: Vec<(usize, Turn)> =
-                order.iter().filter_map(|&i| self.next(i, &states[i], budget).map(|t| (i, t))).collect();
-            if self.screen {
-                // A worker keeps one test's baseline checkpoints at a time.
-                round.sort_by_key(|(i, turn)| self.covering[*i][turn.test]);
-            }
+            let round = self.round(order, &ledger.states, budget);
             if round.is_empty() {
-                return false;
+                return None;
             }
             for (i, turn) in round {
-                let mut out = Deadline { host: &*host, deadline };
-                let Some(r) = self.turn(i, &turn, &mut screen, &mut out) else { return true };
-                *detected += usize::from(r.bug || r.step_bound);
-                self.record(&mut states[i], turn, r);
+                if ledger.cost >= ledger.max_cost {
+                    return Some(StoppedBy::EffortLimit);
+                }
+                let Some(r) = take(&*host, i, turn) else { return Some(StoppedBy::Timeout) };
+                // whether a repeated turn ran again depends on timing; it counts once
+                if self.key(i, &turn).is_some_and(|key| !ledger.counted.insert(key)) {
+                    ledger.reused_turns += 1;
+                } else {
+                    ledger.cost += r.cost;
+                    ledger.screened_schedules += if self.screen { r.schedules } else { 0 };
+                }
+                ledger.detected += usize::from(r.bug || r.step_bound);
+                self.record(&mut ledger.states[i], turn, r);
                 // they take their turns from the next round
-                self.release(i, states);
-                report_detected(host, progress, *detected);
-            }
-            if host.now() >= deadline {
-                return true;
+                self.release(i, &mut ledger.states);
+                report_detected(host, progress, ledger.detected);
             }
         }
+    }
+
+    fn key(&self, i: usize, turn: &Turn) -> Option<TurnKey<'a>> {
+        self.shared[i].map(|key| (key, self.covering[i][turn.test], turn.visit, turn.schedules, turn.fair))
     }
 
     /// Once mutant `i` is detected, lets the mutants waiting for it run, and returns them.
@@ -1526,24 +1585,22 @@ impl Mutants<'_> {
             return None;
         }
         let t = self.covering[i][turn.test];
-        let turn_key = self.shared[i].map(|key| (key, t, turn.visit, turn.schedules, turn.fair));
+        let turn_key = self.key(i, turn);
         if let Some(result) = turn_key.and_then(|key| self.cache.lock().unwrap().get(&key).cloned()) {
-            self.hits.fetch_add(1, Ordering::Relaxed);
             return Some(result);
         }
         let tc = &self.passed[t].0;
         if self.screen {
             let root = self.mutants[i].fun.expect("only function mutations are screened");
             let (worker, screen) = screen.get_or_insert_with(|| (self.prog.clone(), MutationScreen::new(self.prog)));
-            let (ran, bug) = mutation::with_mutant(self.prog, worker, &self.mutants[i], |variant| {
+            let (ran, bug, cost) = mutation::with_mutant(self.prog, worker, &self.mutants[i], |variant| {
                 let out = std::cell::RefCell::new(&mut *out);
                 screen.check(self.prog, variant, root, t, tc, &self.opts[t], &|| out.borrow_mut().cancelled())
             });
-            self.first_pass_schedules.fetch_add(ran, Ordering::Relaxed);
             if out.cancelled() {
                 return None;
             }
-            let result = TurnResult { bug, schedules: ran, ..Default::default() };
+            let result = TurnResult { bug, schedules: ran, cost, ..Default::default() };
             if let Some(key) = turn_key {
                 self.cache.lock().unwrap().insert(key, result.clone());
             }
@@ -1571,139 +1628,229 @@ impl Mutants<'_> {
             error: None,
             bug: res.report.num_bugs > 0,
             step_bound,
-            schedules: res.report.explored_fair_schedules + res.report.explored_unfair_schedules,
+            schedules: res.report.explored(),
             complete: res.exhaustive.as_ref().is_some_and(|x| x.complete()),
             live_cycles: res.exhaustive.as_ref().is_some_and(|x| x.live_cycles_unchecked()),
+            cost: res.cost + compile_cost(checker.code.size()),
         };
         if let Some(key) = turn_key.filter(|_| !res.cancelled || step_bound) {
             self.cache.lock().unwrap().insert(key, result.clone());
         }
         Some(result)
     }
+}
 
-    /// Takes the turns of every mutant on `workers` threads, until each is done (see
-    /// [`State::next_turn`]) or `deadline`, recording them in `states`; returns whether
-    /// the deadline stopped it.
-    /// A worker takes the waiting turn of the mutant with the fewest turns (then the first
-    /// in `order`), so a slow turn holds up only its own mutant, not the other workers.
-    /// Counts the mutants detected in `detected`.
-    #[allow(clippy::too_many_arguments)]
-    fn run_threads(
-        &self,
-        host: &mut dyn Host,
-        threads: crate::host::Threads,
-        workers: usize,
-        deadline: f64,
-        budget: usize,
-        order: &[usize],
-        states: &mut [State],
-        progress: &mut Option<Tracker>,
-        detected: &mut usize,
-    ) -> bool {
-        let mut rank = vec![0; states.len()];
+/// The turns waiting for a worker.
+#[derive(Default)]
+struct Queue {
+    /// As (priority, place in the order of a round, mutant, turn), smallest first.
+    waiting: std::sync::Mutex<BTreeMap<(usize, usize, usize), Turn>>,
+    changed: std::sync::Condvar,
+    closed: AtomicBool,
+}
+
+impl Queue {
+    /// Waits for a turn; `None` once the queue is closed.
+    fn next(&self) -> Option<(usize, Turn)> {
+        let mut waiting = self.waiting.lock().unwrap();
+        loop {
+            if self.closed.load(Ordering::Relaxed) {
+                return None;
+            }
+            if let Some(((_, _, i), turn)) = waiting.pop_first() {
+                return Some((i, turn));
+            }
+            waiting = self.changed.wait(waiting).unwrap();
+        }
+    }
+}
+
+/// Closes the queue when dropped.
+struct Close<'q>(&'q Queue);
+
+impl Drop for Close<'_> {
+    fn drop(&mut self) {
+        // under the lock, so that no worker is between looking and waiting
+        let _waiting = self.0.waiting.lock();
+        self.0.closed.store(true, Ordering::Relaxed);
+        self.0.changed.notify_all();
+    }
+}
+
+/// Takes turns from the queue and sends their results until it is closed.
+fn work(
+    queue: &Queue,
+    results: &mpsc::Sender<(usize, Turn, TurnResult)>,
+    take: &mut dyn FnMut(usize, &Turn) -> Option<TurnResult>,
+) {
+    // a worker that panics never sends its result: without this the others wait for more
+    // turns, and the count for the result, forever
+    let _close = Close(queue);
+    while let Some((i, turn)) = queue.next() {
+        let Some(r) = take(i, &turn) else { break };
+        let _ = results.send((i, turn, r));
+    }
+}
+
+/// The turns taken but not counted yet. Workers go on with a mutant's next turn as soon as
+/// they finished one: it does not depend on the other mutants, except that a coarse
+/// mutant's detection lets those inside it go on.
+struct Ahead<'m, 'a> {
+    job: &'m Mutants<'a>,
+    budget: usize,
+    /// Each mutant's place in the order of a round.
+    rank: Vec<usize>,
+    /// The mutants once every turn taken is counted.
+    states: Vec<State>,
+    /// Mutants with a turn waiting or running.
+    busy: Vec<bool>,
+    done: Vec<VecDeque<(Turn, TurnResult)>>,
+}
+
+impl<'m, 'a> Ahead<'m, 'a> {
+    fn new(job: &'m Mutants<'a>, budget: usize, order: &[usize], states: Vec<State>) -> Ahead<'m, 'a> {
+        let n = states.len();
+        let mut rank = vec![0; n];
         for (r, &i) in order.iter().enumerate() {
             rank[i] = r;
         }
-        // waiting turns as (turns taken, rank, mutant, test, visit), smallest first
-        type Waiting = std::cmp::Reverse<(usize, usize, usize, usize, u32, usize, bool)>;
-        struct Queue {
-            waiting: std::collections::BinaryHeap<Waiting>,
-            running: usize,
-            closed: bool,
-        }
-        let entry = |i: usize, s: &State, t: Turn| {
-            let priority = if self.screen { self.covering[i][t.test] } else { s.turns };
-            std::cmp::Reverse((priority, rank[i], i, t.test, t.visit, t.schedules, t.fair))
-        };
-        // A parent can release a child whose first turn is already queued or running.
-        // Reserve each mutant until the coordinator has recorded its result.
-        let mut scheduled = vec![false; states.len()];
-        let mut waiting = std::collections::BinaryHeap::new();
-        for &i in order {
-            if let Some(t) = self.next(i, &states[i], budget) {
-                scheduled[i] = true;
-                waiting.push(entry(i, &states[i], t));
-            }
-        }
-        let closed = waiting.is_empty();
-        let queue = (std::sync::Mutex::new(Queue { waiting, running: 0, closed }), std::sync::Condvar::new());
-        let cancelled = AtomicBool::new(false);
-        let (tx, rx) = mpsc::channel::<(usize, Turn, TurnResult)>();
-        let jobs: Vec<Job<'_>> = (0..workers)
-            .map(|_| {
-                let (tx, queue, cancelled) = (tx.clone(), &queue, &cancelled);
-                Box::new(move || {
-                    let mut screen = None;
-                    let mut out = Flag(cancelled);
-                    loop {
-                        let next = {
-                            let mut q = queue.0.lock().unwrap();
-                            loop {
-                                if let Some(std::cmp::Reverse((_, _, i, test, visit, schedules, fair))) =
-                                    q.waiting.pop()
-                                {
-                                    q.running += 1;
-                                    break Some((i, Turn { test, visit, schedules, fair }));
-                                }
-                                if q.closed {
-                                    break None;
-                                }
-                                q = queue.1.wait(q).unwrap();
-                            }
-                        };
-                        let Some((i, turn)) = next else { break };
-                        match self.turn(i, &turn, &mut screen, &mut out) {
-                            Some(r) => {
-                                let _ = tx.send((i, turn, r));
-                            }
-                            None => break,
-                        }
-                    }
-                }) as Job<'_>
-            })
-            .collect();
-        drop(tx);
-        let mut time_limit_reached = false;
-        let mut main = || loop {
-            match rx.recv_timeout(Duration::from_millis(20)) {
-                Ok((i, turn, r)) => {
-                    *detected += usize::from(r.bug || r.step_bound);
-                    self.record(&mut states[i], turn, r);
-                    let mut q = queue.0.lock().unwrap();
-                    q.running -= 1;
-                    scheduled[i] = false;
-                    for j in std::iter::once(i).chain(self.release(i, states)) {
-                        if scheduled[j] {
-                            continue;
-                        }
-                        if let Some(t) = self.next(j, &states[j], budget) {
-                            scheduled[j] = true;
-                            q.waiting.push(entry(j, &states[j], t));
-                            queue.1.notify_one();
-                        }
-                    }
-                    if q.waiting.is_empty() && q.running == 0 {
-                        q.closed = true;
-                        queue.1.notify_all();
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-            report_detected(host, progress, *detected);
-            if host.now() >= deadline && !cancelled.load(Ordering::Relaxed) {
-                let mut q = queue.0.lock().unwrap();
-                if !q.closed {
-                    time_limit_reached = true;
-                    q.closed = true;
-                    cancelled.store(true, Ordering::Relaxed);
-                    queue.1.notify_all();
-                }
-            }
-        };
-        (threads.run)(jobs, &mut main);
-        time_limit_reached
+        Ahead { job, budget, rank, states, busy: vec![false; n], done: vec![VecDeque::new(); n] }
     }
+
+    fn start(&mut self, queue: &Queue) {
+        for i in 0..self.states.len() {
+            self.add(queue, i);
+        }
+    }
+
+    /// Queues the next turn of mutant `i`, unless it has one.
+    fn add(&mut self, queue: &Queue, i: usize) {
+        let state = &self.states[i];
+        let Some(turn) = self.job.next(i, state, self.budget).filter(|_| !self.busy[i]) else { return };
+        self.busy[i] = true;
+        let priority = if self.job.screen { self.job.covering[i][turn.test] } else { state.turns };
+        queue.waiting.lock().unwrap().insert((priority, self.rank[i], i), turn);
+        queue.changed.notify_one();
+    }
+
+    fn finished(&mut self, queue: &Queue, i: usize, turn: Turn, r: TurnResult) {
+        self.job.record(&mut self.states[i], turn, r.clone());
+        self.done[i].push_back((turn, r));
+        self.busy[i] = false;
+        self.add(queue, i);
+        for released in self.job.release(i, &mut self.states) {
+            self.add(queue, released);
+        }
+    }
+}
+
+/// What the unchanged model does on a test case, which bounds what its mutants may do.
+struct Probe {
+    cost: u64,
+    /// The share of its schedules that hit the step bound.
+    baseline: f64,
+    /// The options for the mutants.
+    opts: CheckerOptions,
+    /// Schedules of its complete search, if it completed.
+    size: Option<usize>,
+}
+
+impl Probe {
+    fn new(checker: &Checker, tc: &TestCase, opts: &CheckerOptions, exact_cost: u64, out: &mut dyn Output) -> Probe {
+        let mut probe = Probe { cost: 0, baseline: 1.0, opts: opts.clone(), size: None };
+        let mut watch = Watch::new(Box::new(Forward(&mut *out)), 1.0);
+        let Ok(res) = checker.check_mutation(tc, opts, &mut watch) else { return probe };
+        probe.cost += res.cost;
+        if res.cancelled || watch.schedules == 0 {
+            return probe;
+        }
+        probe.baseline = watch.hits as f64 / watch.schedules as f64;
+        let longest = watch.longest;
+        drop(watch);
+        let fair = step_cap(longest, opts.steps.fair);
+        // a liveness spec may stay hot for the same share of the shorter bound
+        let hot = opts.liveness_temperature_threshold.map(|n| n * fair / opts.steps.fair.max(1));
+        let capped = CheckerOptions {
+            limits: crate::checker::runtime::RunLimits {
+                max_work_per_step: work_cap(res.report.max_step_work, opts.limits.max_work_per_step),
+                max_machines: res.report.max_machines.max(1) * STEP_FACTOR,
+                max_inbox: res.report.max_inbox.max(1) * STEP_FACTOR,
+            },
+            steps: crate::checker::runtime::StepBounds {
+                unfair: step_cap(longest, opts.steps.unfair),
+                fair,
+                ..opts.steps
+            },
+            liveness_temperature_threshold: hot,
+            ..opts.clone()
+        };
+        let complete = |r: &crate::checker::engine::CheckResult| {
+            (!r.cancelled && r.report.num_bugs == 0 && r.exhaustive.as_ref().is_some_and(|x| x.complete()))
+                .then(|| r.report.explored())
+        };
+        // only if the unchanged model still passes with it, so a liveness spec is not
+        // reported only because it may stay hot for less long
+        let Ok(res) = checker.check_mutation(tc, &capped, &mut Forward(&mut *out)) else { return probe };
+        probe.cost += res.cost;
+        if res.cancelled || res.report.num_bugs > 0 {
+            return probe;
+        }
+        probe.size = complete(&res);
+        probe.opts = capped;
+        // whether a search longer than a turn completes
+        if probe.size.is_none() {
+            let search = SearchLimits { max_cost: exact_cost, ..SearchLimits::default() };
+            let exact = CheckerOptions { iterations: EXACT, search, ..probe.opts.clone() };
+            if let Ok(res) = checker.check_mutation(tc, &exact, &mut Forward(out)) {
+                probe.cost += res.cost;
+                probe.size = complete(&res);
+            }
+        }
+        probe
+    }
+}
+
+/// `task` for each number below `count`, on the threads if there are any. Past the
+/// deadline a task is told to stop; `None` for one that never started.
+fn on_threads<T: Send>(
+    host: &dyn Host,
+    threads: Option<(Threads, usize)>,
+    deadline: f64,
+    prog: &Program,
+    count: usize,
+    task: &(dyn Fn(&Checker, usize, &mut dyn Output) -> T + Sync),
+) -> Vec<Option<T>> {
+    let Some((threads, workers)) = threads.filter(|_| count > 1) else {
+        let checker = Checker::with_code_coverage(prog);
+        return (0..count).map(|i| Some(task(&checker, i, &mut Deadline { host, deadline }))).collect();
+    };
+    let results: Vec<std::sync::Mutex<Option<T>>> = (0..count).map(|_| std::sync::Mutex::new(None)).collect();
+    let (next, stop) = (std::sync::atomic::AtomicUsize::new(0), AtomicBool::new(false));
+    // disconnects when the last worker is done
+    let (tx, rx) = mpsc::channel::<()>();
+    let jobs: Vec<Job<'_>> = (0..workers.min(count))
+        .map(|_| {
+            let (tx, results, next, stop) = (tx.clone(), &results, &next, &stop);
+            Box::new(move || {
+                let _tx = tx;
+                let checker = Checker::with_code_coverage(prog);
+                while !stop.load(Ordering::Relaxed) {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(result) = results.get(i) else { break };
+                    *result.lock().unwrap() = Some(task(&checker, i, &mut Flag(stop)));
+                }
+            }) as Job<'_>
+        })
+        .collect();
+    drop(tx);
+    (threads.run)(jobs, &mut || {
+        while rx.recv_timeout(Duration::from_millis(5)) == Err(mpsc::RecvTimeoutError::Timeout) {
+            if host.now() >= deadline {
+                stop.store(true, Ordering::Relaxed);
+            }
+        }
+    });
+    results.into_iter().map(|r| r.into_inner().unwrap()).collect()
 }
 
 /// Engine output that counts the schedules that run to the step bound, and stops the
@@ -1797,6 +1944,28 @@ mod tests {
         State::new((0..tests).collect(), vec![false; tests])
     }
 
+    #[test]
+    fn a_panicking_worker_ends_the_others() {
+        let queue = Queue::default();
+        let turn = state(1).next_turn(SCHEDULES).unwrap();
+        queue.waiting.lock().unwrap().insert((0, 0, 0), turn);
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|s| {
+            let workers: Vec<_> = (0..3)
+                .map(|_| {
+                    let (tx, queue) = (tx.clone(), &queue);
+                    s.spawn(move || work(queue, &tx, &mut |_, _| panic!("a turn panics")))
+                })
+                .collect();
+            drop(tx);
+            let ended = rx.recv_timeout(Duration::from_secs(20)).map(|_| ());
+            // so that a failure is reported instead of hanging this test
+            drop(Close(&queue));
+            assert_eq!(ended, Err(mpsc::RecvTimeoutError::Disconnected), "the other workers still wait");
+            assert_eq!(workers.into_iter().filter_map(|w| w.join().err()).count(), 1);
+        });
+    }
+
     fn pass_with(state: &mut State, budget: usize, complete: bool) -> Turn {
         let turn = state.next_turn(budget).unwrap();
         state.record(
@@ -1808,6 +1977,7 @@ mod tests {
                 schedules: turn.schedules,
                 complete,
                 live_cycles: false,
+                cost: 0,
             },
         );
         turn
@@ -1850,6 +2020,7 @@ mod tests {
                 schedules: 10,
                 complete: false,
                 live_cycles: true,
+                cost: 0,
             },
         );
         pass_with(&mut s, 0, false);
@@ -1874,6 +2045,7 @@ mod tests {
                 schedules: 40,
                 complete: true,
                 live_cycles: false,
+                cost: 0,
             },
         );
         assert_eq!(pass_with(&mut s, 0, false).schedules, FIRST_TURN);
@@ -1896,6 +2068,7 @@ mod tests {
                 schedules: SCHEDULES,
                 complete: false,
                 live_cycles: false,
+                cost: 0,
             },
         );
         pass_with(&mut s, 0, false);
@@ -1903,7 +2076,15 @@ mod tests {
         let turn = s.next_turn(TURN).unwrap();
         s.record(
             turn,
-            TurnResult { error: None, bug: true, step_bound: false, schedules: 4, complete: false, live_cycles: false },
+            TurnResult {
+                error: None,
+                bug: true,
+                step_bound: false,
+                schedules: 4,
+                complete: false,
+                live_cycles: false,
+                cost: 0,
+            },
         );
         assert_eq!(s.needed, Some(FIRST_TURN + 4));
     }
@@ -1942,6 +2123,7 @@ mod tests {
                 schedules: RUNAWAY_SAMPLE,
                 complete: false,
                 live_cycles: false,
+                cost: 0,
             },
         );
         assert!(s.next_turn(SCHEDULES).is_none());
@@ -1958,6 +2140,7 @@ mod tests {
                 schedules: RUNAWAY_SAMPLE,
                 complete: false,
                 live_cycles: false,
+                cost: 0,
             },
         );
         assert_eq!((s.detected, s.step_bound), (Some(0), false));
@@ -1978,7 +2161,15 @@ mod tests {
         let turn = s.next_turn(SCHEDULES).unwrap();
         s.record(
             turn,
-            TurnResult { error: None, bug: true, step_bound: false, schedules: 3, complete: false, live_cycles: false },
+            TurnResult {
+                error: None,
+                bug: true,
+                step_bound: false,
+                schedules: 3,
+                complete: false,
+                live_cycles: false,
+                cost: 0,
+            },
         );
         assert!(s.next_turn(SCHEDULES).is_none());
         assert_eq!(s.detected, Some(0));
@@ -2063,7 +2254,7 @@ mod tests {
         assert!(matches!(v[2], Verdict::Subsumed { by: 0, .. }));
         assert!(matches!(v[3], Verdict::Detected { .. }));
         assert!(matches!(v[4], Verdict::Undetected { .. }));
-        // a coarse mutant the time limit left untested leaves the ones inside as they are
+        // a coarse mutant the effort limit left untested leaves the ones inside as they are
         let mut states = vec![state(1), state(1)];
         pass(&mut states[1], false);
         let v = verdicts(&states, &[None, Some(0)], &passed, SCHEDULES, false);
@@ -2078,7 +2269,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mutant_the_time_limit_stopped_before_its_budget_has_no_verdict() {
+    fn a_mutant_a_limit_stopped_before_its_budget_has_no_verdict() {
         let passed = one_test_case();
         // the limit stopped the first phase: nothing detected yet to learn a budget from,
         // so it is the most, and one first turn is far short of it

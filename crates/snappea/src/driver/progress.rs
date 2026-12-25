@@ -40,13 +40,12 @@ pub enum Phase {
         /// One-based position among the test cases of the run, of `tests`.
         test: usize,
         tests: usize,
-        /// Schedules started, by all workers.
+        /// Schedules explored.
         schedules: usize,
         /// The schedule limit (`--schedules`), if there is one.
         schedule_limit: Option<usize>,
         /// Bugs found so far (more than one only with `--explore`).
         bugs: usize,
-        workers: usize,
     },
     /// Running passing test cases against mutants of the code.
     Mutation {
@@ -87,7 +86,7 @@ impl Progress {
     /// The snapshot as JSON, e.g. `{"phase":"check","test_case":"tcMain",...}`.
     pub fn to_json(&self) -> Value {
         let mut v = match &self.phase {
-            Phase::Check { test_case, test, tests, schedules, schedule_limit, bugs, workers } => json!({
+            Phase::Check { test_case, test, tests, schedules, schedule_limit, bugs } => json!({
                 "phase": "check",
                 "test_case": test_case,
                 "test": test,
@@ -95,7 +94,6 @@ impl Progress {
                 "schedules": schedules,
                 "schedule_limit": schedule_limit,
                 "bugs": bugs,
-                "workers": workers,
             }),
             Phase::Mutation { detected, mutants } => json!({
                 "phase": "mutation",
@@ -138,11 +136,6 @@ pub(crate) struct Tracker {
 impl Tracker {
     pub(crate) fn new(phase: Phase, start: f64, time_limit: Option<f64>) -> Tracker {
         Tracker { template: Progress { phase, elapsed: 0.0, time_limit, done: false }, start, last: None }
-    }
-
-    /// The snapshot as it stands.
-    pub(crate) fn progress(&self) -> &Progress {
-        &self.template
     }
 
     /// Updates the counts with `update` and sends a snapshot if one is due.
@@ -217,7 +210,6 @@ mod tests {
                 schedules,
                 schedule_limit: limit,
                 bugs: 0,
-                workers: 8,
             },
             elapsed: 3.12,
             time_limit: Some(10.0),

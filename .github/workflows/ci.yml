@@ -186,3 +186,10 @@ jobs:
         run: npm run test:html
       - name: Smoke-test the wasm module in Node
         run: node crates/snappea-wasm/js/smoke.mjs target/wasm32-unknown-unknown/wasm/snappea_wasm.wasm
+      - name: Results are the same natively, on any number of workers, and in wasm
+        run: |
+          cargo build --release -p snappea --bin snappea --locked
+          node crates/snappea-wasm/js/same-result.mjs target/release/snappea \
+            target/wasm32-unknown-unknown/wasm/snappea_wasm.wasm \
+            examples/model web/demos/{hello,espresso,paxos,retry} \
+            examples/samples/use-cases/{leader-election,job-queue}

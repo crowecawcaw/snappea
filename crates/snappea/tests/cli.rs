@@ -254,7 +254,7 @@ fn native_scheduling_controls_are_removed_and_compat_keeps_them() {
     }
     assert_eq!(compat(&mut h, &["check", "-tc", "tcFine", "--mode", "pex"]), 0, "{}{}", h.stdout, h.stderr);
     assert_eq!(snappea(&mut h, &["check", "--help"]), 0);
-    assert!(h.stdout.contains("the test cases share 10s"));
+    assert!(h.stdout.contains("--effort <LEVEL>"));
     assert!(!h.stdout.contains("--strategy"));
 }
 
@@ -282,10 +282,9 @@ fn workers_find_a_bug_that_replays() {
         // `--max-bugs 1`: the run ends at the first bug, so the bug's trace holds the
         // statistics of the whole run, as the FAIL line counts them
         assert_eq!(snappea(&mut h, &["check", "tcCoins", "--seed", seed, "--max-bugs", "1"]), 1, "{}", h.stdout);
-        assert!(h.stdout.contains(" schedules, 4 workers, "), "{}", h.stdout);
         let txt = read(&h, &format!("{}/bug.txt", OUT));
         assert!(txt.contains("<ErrorLog> Assertion Failed: coins.p:8:1 six heads"), "{}", txt);
-        // the trace ends with the statistics of all workers, as the console reports them
+        // the trace ends with the statistics of the whole search, as the console reports them
         let n = schedules(&h.stdout, "tcCoins");
         assert!(txt.contains(&format!("<StrategyLog> Explored {} schedules", n)), "{}\n{}", n, txt);
         assert!(n < 5000);
@@ -315,7 +314,7 @@ fn workers_share_the_schedule_count() {
     let loaded = check::load(&mut h, &cfg).unwrap();
     check::set_output_directory(&mut h, &mut cfg).unwrap();
     let case = check::testing_process(&mut h, &loaded, &cfg).unwrap();
-    assert_eq!((case.schedules, case.workers, case.bugs), (1003, 4, 0));
+    assert_eq!((case.schedules, case.bugs), (1003, 0));
     assert!(h.stdout.contains("..... Explored 1003 schedules\n"), "{}", h.stdout);
     let progress: Vec<&str> = h.stdout.lines().filter(|l| l.starts_with("..... Schedule #")).collect();
     let mut sorted = progress.clone();
@@ -324,15 +323,79 @@ fn workers_share_the_schedule_count() {
     assert_eq!(sorted.len(), 28, "{:?}", progress);
 }
 
-#[test]
-fn some_runs_use_one_worker() {
-    let mut h = host();
-    for args in [&["-j", "1"][..], &["-v"]] {
-        let mut all = vec!["check", "tcCoins"];
-        all.extend_from_slice(args);
-        snappea(&mut h, &all);
-        assert!(!h.stdout.contains("workers"), "{:?}: {}", args, h.stdout);
+/// The JSON of a check, without what the machine decides: how long it took, and memory use.
+fn same_everywhere(json: &str) -> serde_json::Value {
+    fn strip(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(o) => {
+                o.retain(|k, _| k != "seconds" && !k.contains("memory"));
+                o.values_mut().for_each(strip);
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(strip),
+            _ => {}
+        }
     }
+    let mut v = serde_json::from_str(json).unwrap();
+    strip(&mut v);
+    v
+}
+
+/// Also mutation testing, and at a limit: neither the workers nor their timing show.
+#[test]
+fn a_check_does_not_depend_on_the_workers() {
+    let check = |args: &[&str]| {
+        let mut h = MemHost::new("/w");
+        h.threads = Some(Threads { available: 4, run: run_threads });
+        h.add_file("counter.p", COUNTER);
+        h.add_file("coins.p", COINS);
+        snappea(&mut h, &[&["check", "--strict", "--json", "--effort", "low"], args].concat());
+        same_everywhere(&h.stdout)
+    };
+    for model in ["counter.p", "coins.p"] {
+        let one = check(&[model, "-j", "1"]);
+        assert!(one["mutation"].is_object(), "{one}");
+        for workers in ["2", "3", "4"] {
+            assert_eq!(check(&[model, "-j", workers]), one, "{model} on {workers} workers");
+        }
+        assert_eq!(check(&[model]), one, "{model}, one worker per core");
+    }
+}
+
+#[test]
+fn a_check_that_reaches_the_timeout_fails_as_unfinished() {
+    fn clock() -> f64 {
+        static SECONDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        SECONDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as f64
+    }
+    let mut h = host();
+    h.clock = clock;
+    // the limit is on the whole command: later test cases get no time of their own
+    let args = ["check", "--timeout", "2s", "--warn", "all", "--no-mutation"];
+    assert_eq!(snappea(&mut h, &[&args[..], &["--json"]].concat()), 1, "{}{}", h.stdout, h.stderr);
+    let v: serde_json::Value = serde_json::from_str(&h.stdout).unwrap();
+    assert_eq!(v["summary"]["status"], "timeout", "{v}");
+    let cases = v["test_cases"].as_array().unwrap();
+    assert!(cases.iter().all(|c| c["stopped_by"] == "timeout" && c["result"] == "not_finished"), "{v}");
+    assert_eq!(snappea(&mut h, &args), 1);
+    assert!(h.stdout.contains("The check did not finish: it reached --timeout"), "{}", h.stdout);
+    assert!(h.stderr.contains("Raise or drop --timeout") || h.stdout.contains("Raise or drop --timeout"));
+
+    // a lint failure does not hide it
+    h.add_file("m.p", "event eUnused; machine M { start state S { entry { assert $ == $; } } } test tc [main=M]: {M};");
+    let args = ["check", "m.p", "--timeout", "2s", "--no-mutation"];
+    assert_eq!(snappea(&mut h, &args), 2, "{}{}", h.stdout, h.stderr);
+    assert!(h.stdout.contains("The check did not finish: it reached --timeout"), "{}", h.stdout);
+    assert!(h.stdout.contains("lint failed"), "{}", h.stdout);
+}
+
+#[test]
+fn a_random_seed_is_printed_and_repeats() {
+    let mut h = host();
+    snappea(&mut h, &["check", "tcCoins", "--seed", "random"]);
+    let seed = h.stdout.split("--seed ").nth(1).expect("the seed is printed").split(')').next().unwrap().to_string();
+    let first: Vec<String> = h.stdout.lines().filter(|l| l.contains("schedule")).map(str::to_string).collect();
+    snappea(&mut h, &["check", "tcCoins", "--seed", &seed]);
+    assert!(first.iter().filter(|l| l.starts_with("FAIL")).all(|l| h.stdout.contains(&l[..l.rfind(',').unwrap()])));
 }
 
 #[test]
@@ -726,15 +789,12 @@ fn check_requires_aggregate_coverage_and_supports_scoped_suppressions() {
     assert_eq!(result["coverage"]["uncovered_required"].as_array().unwrap().len(), 2);
     assert_eq!(result["summary"]["status"], "coverage_failed");
     assert_eq!(result["summary"]["coverage_gaps"], 2);
-    assert_eq!(result["summary"]["mutation_time_limit_reached"], false);
+    assert_eq!(result["summary"]["mutation_effort_limit_reached"], false);
     assert_eq!(result["summary"]["uncovered"][0]["file"], "coverage.p");
     assert!(json.find("\"summary\"").unwrap() < json.find("\"coverage\"").unwrap());
-    assert_eq!(
-        result["coverage"]["failure"]["message"],
-        "Required coverage was not reached within the run budget (2 points)."
-    );
+    assert_eq!(result["coverage"]["failure"]["message"], "Required coverage was not reached (2 points).");
     assert!(result["coverage"]["failure"]["help"].as_str().unwrap().contains("Add scenarios"));
-    assert!(h.stdout.contains("Required coverage was not reached within the run budget (2 points)."), "{}", h.stdout);
+    assert!(h.stdout.contains("Required coverage was not reached (2 points)."), "{}", h.stdout);
     assert!(h.stdout.contains("Add scenarios that reach the listed sites"), "{}", h.stdout);
 
     assert_eq!(snappea(&mut h, &["check", "coverage.p", "--no-mutation", "--warn", "coverage", "--format", "text"]), 0);
@@ -1106,7 +1166,7 @@ fn check_reports_mutants_no_test_case_detects() {
     assert_eq!(m["undetected"][0]["search_complete"], true);
     assert_eq!(m["undetected"][0]["schedules"], 4);
     assert_eq!(m["suppressed"], 0);
-    assert_eq!(m["time_limit_reached"], false);
+    assert_eq!(m["stopped_by"], serde_json::Value::Null);
     // without `--strict` only the body and the `announce` are mutants; the undetected body fails the check
     assert_eq!(snappea(&mut h, &["check", "counter.p", "--json"]), 1, "{}{}", h.stdout, h.stderr);
     let v: serde_json::Value = serde_json::from_str(&h.stdout).unwrap();
@@ -1638,7 +1698,7 @@ fn a_timed_model_that_never_ends_says_it_was_sampled() {
     assert!(h.stdout.contains("note: timed model: clocks only grow"), "{}", h.stdout);
     snappea(&mut h, &[&args[..], &["--json"]].concat());
     let v: serde_json::Value = serde_json::from_str(&h.stdout).unwrap();
-    assert_eq!(v["test_cases"][0]["incomplete_reason"], "timed_model_sampled", "{}", v["test_cases"][0]);
+    assert_eq!(v["test_cases"][0]["time_tracked"], true, "{}", v["test_cases"][0]);
 }
 
 #[test]
@@ -1651,13 +1711,12 @@ fn a_search_near_the_memory_limit_stops_and_says_so() {
     snappea(&mut h, &[&args[..], &["--format", "text"]].concat());
     assert!(h.stdout.contains("memory limit reached"), "{}{}", h.stdout, h.stderr);
     assert!(h.stdout.contains("hint: search stopped at 800 MB of 1000 MB memory; shrink bounds"), "{}", h.stdout);
-    assert!(h.stdout.contains("1 test case not proved: 1 not settled"), "{}", h.stdout);
-    snappea(&mut h, &[&args[..], &["--json"]].concat());
+    assert!(h.stdout.contains("The check did not finish: memory use neared the limit"), "{}", h.stdout);
+    assert_eq!(snappea(&mut h, &[&args[..], &["--json"]].concat()), 1, "not a pass");
     let v: serde_json::Value = serde_json::from_str(&h.stdout).unwrap();
     let case = &v["test_cases"][0];
-    assert_eq!(case["incomplete_reason"], "memory_limit", "{}", case);
+    assert_eq!(case["stopped_by"], "memory_limit", "{}", case);
     assert_eq!(case["memory_limit_reached"]["limit_mb"], 1000, "{}", case);
-    assert_eq!(case["time_limit_reached"], false, "{}", case);
     assert_eq!(v["summary"]["safety"]["status"], "incomplete", "{}", v["summary"]);
     // upstream-compatible output keeps upstream's text for a stopped search
     compat(&mut h, &["check", "coins.p", "-tc", "tcFine", "--schedules", "100"]);
@@ -1730,21 +1789,18 @@ fn typos_in_commands_options_and_test_names_get_suggestions() {
 }
 
 #[test]
-fn auto_explains_per_worker_handoffs_in_text_and_json() {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+fn auto_explains_each_parts_handoff_in_text_and_json() {
     let mut h = host();
-    h.clock = || START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64();
     h.add_file("range.p", "machine Main { start state S { entry { var n: int; var i: int; while (i < 200) { n = n + choose(10000); i = i + 1; } } } } test tcMain [main=Main]: { Main };");
-    let args =
-        ["check", "range.p", "--timeout", "1s", "--workers", "2", "--no-mutation", "--warn", "all", "--seed", "7"];
+    let args = ["check", "range.p", "--effort", "low", "--no-mutation", "--warn", "all", "--seed", "7"];
     assert_eq!(snappea(&mut h, &[&args[..], &["--json"]].concat()), 0, "{}{}", h.stderr, h.stdout);
     let v: serde_json::Value = serde_json::from_str(&h.stdout).unwrap();
     let case = &v["test_cases"][0];
     assert_eq!(case["search_complete"], false);
     let handoffs = case["auto_handoffs"].as_array().unwrap();
-    assert_eq!(handoffs.len(), 2, "{case}");
+    assert!(!handoffs.is_empty(), "{case}");
     for (i, handoff) in handoffs.iter().enumerate() {
-        assert_eq!(handoff["worker"], i + 1);
+        assert_eq!(handoff["part"], i + 1);
         assert_eq!(handoff["reason"], "retained alternative limit reached");
         assert!(handoff["after_schedules"].as_u64().unwrap() >= 1);
         assert!(handoff["choices"].as_u64().unwrap() > 0);
@@ -1756,11 +1812,7 @@ fn auto_explains_per_worker_handoffs_in_text_and_json() {
         h.stderr,
         h.stdout
     );
-    assert!(
-        h.stdout.contains("auto tcMain: worker 1 switched from exhaustive search to sampling after"),
-        "{}",
-        h.stdout
-    );
+    assert!(h.stdout.contains("auto tcMain: part 1 switched from exhaustive search to sampling after"), "{}", h.stdout);
     assert!(h.stdout.contains("retained alternative limit reached"), "{}", h.stdout);
 }
 
@@ -2249,9 +2301,7 @@ fn the_documented_check_output_matches_a_run_of_the_example_model() {
             }
         }
     }
-    // a time limit of its own lets the exhaustive search finish, so the verdict does not
-    // depend on how busy the machine is; the output is that of a plain `snappea check`
-    assert_eq!(snappea(&mut h, &["check", "--timeout", "1m"]), 1, "{}{}", h.stdout, h.stderr);
+    assert_eq!(snappea(&mut h, &["check"]), 1, "{}{}", h.stdout, h.stderr);
     let doc = include_str!("../../../docs/checking-models.md").replace("\r\n", "\n");
     let start = doc.find("```\n$ snappea check\n").expect("the sample in docs/checking-models.md") + 4;
     let sample = &doc[start..start + doc[start..].find("```").unwrap()];

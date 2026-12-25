@@ -30,7 +30,7 @@ cli = ["checker"]
 # Internal: the checker library (`snappea::syntax`, `snappea::sema`, `snappea::checker`,
 # `snappea::host`, `snappea::project`, `snappea::driver`), which `test` and `cli` both need.
 # JSON objects keep their key order, so payloads read and reports print alike in both.
-checker = ["dep:snappea-syntax", "dep:snappea-lint", "dep:roxmltree", "dep:rustc-hash", "dep:serde_json", "serde_json/preserve_order", "dep:sha2"]
+checker = ["dep:snappea-syntax", "dep:snappea-lint", "dep:roxmltree", "dep:libm", "dep:rustc-hash", "dep:serde_json", "serde_json/preserve_order", "dep:sha2"]
 
 [[bin]]
 name = "snappea"
@@ -45,6 +45,8 @@ required-features = ["bin"]
 [dependencies]
 snappea-syntax = { workspace = true, optional = true }
 snappea-lint = { workspace = true, optional = true }
+# `ln` and `exp` with the same result on every platform
+libm = { version = "0.2", default-features = false, optional = true }
 regex = { version = "1", default-features = false, features = ["std", "unicode"], optional = true }
 roxmltree = { workspace = true, optional = true }
 rustc-hash = { workspace = true, optional = true }

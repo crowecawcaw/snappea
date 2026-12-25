@@ -3,10 +3,10 @@
 //! mutants and suppressions that match nothing.
 mod common;
 
-use common::snappea;
+use common::{run_threads, snappea};
 
 use serde_json::Value;
-use snappea::host::MemHost;
+use snappea::host::{MemHost, Threads};
 
 #[test]
 fn mutation_verdicts_do_not_depend_on_the_lint_gate() {
@@ -19,7 +19,6 @@ fn mutation_verdicts_do_not_depend_on_the_lint_gate() {
         snappea(&mut h, &args);
         let mut m = json(&h)["mutation"].clone();
         m["seconds"] = Value::Null;
-        m["first_pass_seconds"] = Value::Null;
         results.push(m);
     }
     assert_eq!(results[0], results[1]);
@@ -176,7 +175,7 @@ fn cold_first_pass_finds_witnesses_and_leaves_survivors_for_adaptive_search() {
             assert!(detections <= m["detected"].as_u64().unwrap());
         }
         assert!(!m["likely_equivalent"].as_array().unwrap().is_empty(), "{m}");
-        assert_eq!(m["time_limit_reached"], false);
+        assert_eq!(m["stopped_by"], serde_json::Value::Null);
     }
 }
 
@@ -489,25 +488,40 @@ test watched [main=Main]: assert Watch in { Main, Server };
     }
 }
 
+/// Where the effort limit stops mutation testing is a matter of counts, too.
 #[test]
-fn deny_mutation_fails_on_mutants_the_time_limit_left_untested() {
-    // a clock that runs a second per reading, so mutation testing reaches its limit
-    fn clock() -> f64 {
-        static SECONDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        SECONDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as f64
+fn mutation_testing_stops_at_the_same_turn_on_every_number_of_workers() {
+    use snappea::checker::effort::{Effort, EffortLimits};
+    use snappea::checker::engine::{Checker, CheckerOptions};
+    use snappea::driver::{check::CheckConfig, check::StoppedBy, mutation};
+    let mut sources = snappea::syntax::SourceMap::new();
+    let choice = "if ($) { send s, eCrash; }";
+    sources.add("g.p", OPTIONAL_CRASH.replace(choice, &choice.repeat(4)));
+    let analysis = snappea::sema::compile(&sources, &snappea::sema::Options::default()).expect("compiles");
+    let prog = &analysis.program;
+    let test = prog.test_cases().remove(0);
+    let opts = CheckerOptions { iterations: 50, activity_coverage: true, ..Default::default() };
+    let checker = Checker::with_code_coverage(prog);
+    let coverage = checker.check(&test, &opts, &mut Vec::new()).unwrap().coverage.unwrap();
+    let hits = snappea::checker::code_coverage::Hits::from_info(prog, &checker.coverage_tables(), &coverage);
+    let run = |workers: usize, mutation_cost: u64| {
+        let mut h = MemHost::new("/w");
+        h.threads = Some(Threads { available: 4, run: run_threads });
+        let cfg = CheckConfig { workers: Some(workers), ..CheckConfig::snappea() };
+        let limits = EffortLimits { mutation_cost, ..Effort::High.limits() };
+        let report =
+            mutation::run(&mut h, prog, &cfg, &[(test.clone(), hits.clone())], &[], &[], &[], &[], limits, true);
+        let mut told = report.to_json();
+        told["seconds"] = Value::Null;
+        (report.stopped_by, told)
+    };
+    let mut stopped = 0;
+    for cost in (0..10).map(|k| 250_000 << k) {
+        let one = run(1, cost);
+        stopped += usize::from(one.0 == Some(StoppedBy::EffortLimit));
+        for workers in [2, 4] {
+            assert_eq!(run(workers, cost), one, "{workers} workers, cost {cost}");
+        }
     }
-    let mut h = MemHost::new("/w");
-    h.clock = clock;
-    h.add_file("g.p", OPTIONAL_ANSWER);
-    let args = ["check", "g.p", "--timeout", "1h", "--mutation-timeout", "2s", "--json"];
-    for (extra, code, status) in [
-        (&[][..], 0, "passed"),
-        (&["--deny", "mutation"][..], 1, "mutation_incomplete"),
-        (&["--deny", "mutation", "--warn", "all"][..], 0, "passed"),
-    ] {
-        assert_eq!(snappea(&mut h, &[&args[..], extra].concat()), code, "{extra:?}: {}", h.stdout);
-        let summary = &json(&h)["summary"];
-        assert_eq!(summary["status"], status, "{extra:?}: {summary}");
-        assert!(summary["mutants_not_tested"].as_u64().unwrap() > 0, "{extra:?}: {summary}");
-    }
+    assert!(stopped >= 2, "the costs are too high to test the limit");
 }

@@ -12,12 +12,12 @@ Sample 5 of `../examples/` rewritten with no new syntax. The extension is:
 Runs with the current build:
 
 ```
-$ snappea check tcRetry --timeout 10s                        # no latency file
+$ snappea check tcRetry                                      # no latency file
 FAIL  tcRetry (bug found after ...)
       Assertion Failed: PSpec/Budget.p:8:7 resolved (ok = False) after up to 1050000us; deadline is 1000000us
 
-$ snappea check tcRetry --timeout 10s --latency PTst/latency.toml          # same bug
-$ snappea check tcRetry --timeout 10s --latency PTst/latency.toml --timed  # same bug
+$ snappea check tcRetry --latency PTst/latency.toml          # same bug
+$ snappea check tcRetry --latency PTst/latency.toml --timed  # same bug
 ```
 
 Time is tracked as soon as the model declares the time functions: the timer

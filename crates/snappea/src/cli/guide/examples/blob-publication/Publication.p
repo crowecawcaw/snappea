@@ -3,7 +3,7 @@
  * Store persists three separate staging operations and one atomic root update.
  * Publisher drops local progress at one chosen boundary, rereads after recovery,
  * and retains the request ID. Two clients also race on the root version.
- * Run: snappea check Publication.p --timeout 30s --deny mutation --json
+ * Run: snappea check Publication.p --deny mutation --json
  * Then: python -m pip install pysnappea pytest; python -m pytest -q
  */
 type Record = (id: int, generation: int);

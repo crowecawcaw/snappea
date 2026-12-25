@@ -54,8 +54,13 @@ impl Behavior {
 }
 
 /// The behaviors of `prog`'s schedules of `tc`, or `None` when the run could not finish
-/// before the deadline.
-fn behaviors(prog: &Program, tc: &TestCase, opts: &CheckerOptions, out: &mut Deadline) -> Option<BTreeSet<Behavior>> {
+/// before the deadline, and what the run cost.
+fn behaviors(
+    prog: &Program,
+    tc: &TestCase,
+    opts: &CheckerOptions,
+    out: &mut Deadline,
+) -> Option<(BTreeSet<Behavior>, u64)> {
     let checker = Checker::with_code_coverage(prog);
     let res = checker.check(tc, opts, out).ok()?;
     if res.cancelled {
@@ -76,17 +81,18 @@ fn behaviors(prog: &Program, tc: &TestCase, opts: &CheckerOptions, out: &mut Dea
             found.insert(Behavior::Handles(s, EventId(e)));
         }
     }
-    Some(found)
+    Some((found, res.cost))
 }
 
 /// Groups the undetected mutants `candidates` (each with the test cases that ran it) by
 /// a behavior they stop (see the module comment). A mutant that stops nothing, or
-/// nothing another one stops, is left out. Empty when the deadline comes first: a partial
+/// nothing another one stops, is left out. Empty when that costs more than `max_cost`, or at the deadline: a partial
 /// grouping would hide which survivors share a cause.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn group(
     host: &dyn Host,
     deadline: f64,
+    max_cost: u64,
     prog: &Program,
     mutants: &[Mutant],
     candidates: &[(usize, &[String])],
@@ -97,6 +103,12 @@ pub(super) fn group(
         return Vec::new();
     }
     let mut out = Deadline { host, deadline };
+    let mut left = max_cost;
+    let mut behaviors = |prog: &Program, tc: &TestCase, opts: &CheckerOptions| {
+        let (found, cost) = behaviors(prog, tc, opts, &mut out)?;
+        left = left.checked_sub(cost)?;
+        Some(found)
+    };
     let run_opts = |t: usize, seed: u32| CheckerOptions {
         iterations: SCHEDULES,
         activity_coverage: true,
@@ -113,8 +125,8 @@ pub(super) fn group(
             continue;
         }
         let tc = &passed[t].0;
-        let a = behaviors(prog, tc, &run_opts(t, opts[t].seed), &mut out);
-        let b = behaviors(prog, tc, &run_opts(t, opts[t].seed.wrapping_add(1)), &mut out);
+        let a = behaviors(prog, tc, &run_opts(t, opts[t].seed));
+        let b = behaviors(prog, tc, &run_opts(t, opts[t].seed.wrapping_add(1)));
         let (Some(a), Some(b)) = (a, b) else { return Vec::new() };
         base.insert(t, a.intersection(&b).copied().collect());
     }
@@ -123,7 +135,7 @@ pub(super) fn group(
         let changed = mutation::apply(prog, &mutants[i]);
         let mut stopped = BTreeSet::new();
         for t in tests.iter().filter_map(index) {
-            let Some(seen) = behaviors(&changed, &passed[t].0, &run_opts(t, opts[t].seed), &mut out) else {
+            let Some(seen) = behaviors(&changed, &passed[t].0, &run_opts(t, opts[t].seed)) else {
                 return Vec::new();
             };
             stopped.extend(base[&t].difference(&seen).copied());

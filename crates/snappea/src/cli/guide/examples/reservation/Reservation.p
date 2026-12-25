@@ -20,8 +20,8 @@
  * see Balance.p in `snappea guide example cas-retry` for candidates, failed CAS, reload and recomputation.
  *
  * Run from this directory:
- *   snappea check Reservation.p tcAtomicConditionalReserve tcTwoSequentialSuccesses --timeout 5s
- *   snappea check Reservation.p tcReadCheckWrite --timeout 5s
+ *   snappea check Reservation.p tcAtomicConditionalReserve tcTwoSequentialSuccesses --effort low
+ *   snappea check Reservation.p tcReadCheckWrite --effort low
  * Positive suite must complete with required coverage; negative must fail
  * "reservations exceed available capacity". Unfiltered check includes the defect.
  *   python -m pip install pysnappea
