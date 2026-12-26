@@ -140,8 +140,8 @@ Exploration:
 Strategies are chosen automatically. A passing test case is `proved` when every
 schedule was checked. Otherwise its search `settled` (most of it found nothing new, so
 more effort is not needed) or was `not settled` when it reached the effort limit. That
-passes too, with a hint: raise the effort or shrink the test. `-v` adds schedule counts,
-and explores each test case in one search, so its results differ from those without.
+passes too, with a hint: raise the effort or shrink the test. `-v` adds schedule counts;
+it reports more of the same search, so the results are those of a run without it.
 
 Time (for models with timeouts or latency budgets):
       --latency <FILE>[:<PROFILE>]
@@ -183,11 +183,13 @@ Inputs:
 
 Output:
       --inspect-trace       Include source and values in replay traces; also retain a bounded
-                            sample of early executions in schedules.json. Search is unchanged.
+                            sample of early executions in schedules.json. The search and
+                            its result stay the same.
   -o, --out <DIR>           Output folder (default: PCheckerOutput)
       --list-suppressions   List suppressed mutants with reasons and stale suppressions.
-  -v, --verbose             Show progress, statistics and driver limits, and log every
-                            schedule (on one worker).
+  -v, --verbose             Show progress, statistics and driver limits. The search and
+                            its result stay the same. For a schedule's log, read
+                            bug.txt or run `snappea replay -v`.
       --progress <WHEN>     auto, off or json. auto (default) shows a status line
                             when stderr is a terminal and a line every 30s in CI
                             (CI set); none with --verbose. json writes a JSON

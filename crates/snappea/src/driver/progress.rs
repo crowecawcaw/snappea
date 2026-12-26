@@ -42,7 +42,7 @@ pub enum Phase {
         tests: usize,
         /// Schedules explored.
         schedules: usize,
-        /// The schedule limit (`--schedules`), if there is one.
+        /// The schedule limit, if there is one (`snappea-compat check --schedules`).
         schedule_limit: Option<usize>,
         /// Bugs found so far (more than one only with `--explore`).
         bugs: usize,
