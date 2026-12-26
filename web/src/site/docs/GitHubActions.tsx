@@ -48,7 +48,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install snappea
-        run: curl -fsSL ${INSTALL_SH} | sh -s -- --version 0.3.1
+        run: curl -fsSL ${INSTALL_SH} | sh -s -- --version 0.4.0
 
       - name: Check the model
         run: snappea check
@@ -131,7 +131,7 @@ jobs:
       tests: \${{ steps.list.outputs.tests }}
     steps:
       - uses: actions/checkout@v7
-      - run: curl -fsSL ${INSTALL_SH} | sh -s -- --version 0.3.1
+      - run: curl -fsSL ${INSTALL_SH} | sh -s -- --version 0.4.0
       - id: list
         working-directory: model
         run: echo "tests=$(snappea tests | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
@@ -145,7 +145,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: curl -fsSL ${INSTALL_SH} | sh -s -- --version 0.3.1
+      - run: curl -fsSL ${INSTALL_SH} | sh -s -- --version 0.4.0
       - working-directory: model
         run: snappea check "\${{ matrix.test }}" --effort high
 `}</Code>
@@ -161,7 +161,7 @@ jobs:
       - name: Install snappea
         shell: pwsh
         env:
-          SNAPPEA_VERSION: 0.3.1
+          SNAPPEA_VERSION: 0.4.0
         run: irm ${INSTALL_PS1} | iex
 `}</Code>
       </section>

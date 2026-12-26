@@ -4,7 +4,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>io.github.crowecawcaw</groupId>
   <artifactId>snappea</artifactId>
-  <version>0.3.2-SNAPSHOT</version>
+  <version>0.4.0</version>
   <packaging>jar</packaging>
 
   <name>snappea</name>
