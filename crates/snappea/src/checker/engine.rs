@@ -110,10 +110,6 @@ pub struct CheckerOptions {
     pub scenarios_ignore_unhandled: bool,
     /// Count where schedules branch (`CheckResult::branching`).
     pub branching: bool,
-    /// With `verbose`: the most schedules `CheckResult::verbose_json_trace` keeps (0: all).
-    /// Each takes about 100 KB, so keeping every schedule of a long search runs out of
-    /// memory.
-    pub verbose_trace_schedules: usize,
 }
 
 impl Default for CheckerOptions {
@@ -153,7 +149,6 @@ impl Default for CheckerOptions {
             resume_prefixes: true,
             partial_order: true,
             value_classes: true,
-            verbose_trace_schedules: 0,
         }
     }
 }
@@ -866,8 +861,7 @@ impl<'a, 'p> Explorer<'a, 'p> {
             && matches!(opts.strategy, StrategyKind::Auto | StrategyKind::Dfs | StrategyKind::RandomDfs)
             && time.is_none()
             && checker.foreign.is_none()
-            && !config.logging
-            && !opts.inspection_trace;
+            && !config.logging;
         if checkpoint {
             strategy.track_initial_prefix();
         }
@@ -1027,9 +1021,7 @@ impl<'a, 'p> Explorer<'a, 'p> {
                     assignment: *assignment,
                     foreign: checker.foreign.clone(),
                     time: time.clone(),
-                    json_trace: verbose_json
-                        .as_ref()
-                        .is_some_and(|v| opts.verbose_trace_schedules == 0 || v.len() < opts.verbose_trace_schedules),
+                    json_trace: verbose_json.is_some(),
                     coverage: coverage_tables.as_ref().map(|t| {
                         let cov = Coverage::new(t.clone(), result.coverage.take().unwrap_or_default())
                             .with_condition_guidance(*guided);
@@ -1089,12 +1081,6 @@ impl<'a, 'p> Explorer<'a, 'p> {
                 *tasks_used += 1 + rt.handler_starts;
                 if let (Some(all), Some(j)) = (verbose_json.as_mut(), rt.json.take()) {
                     all.push(j.to_json(false));
-                    if all.len() == opts.verbose_trace_schedules {
-                        out.borrow_mut().line(&format!(
-                            "..... The verbose JSON trace keeps the first {} schedules only.",
-                            all.len()
-                        ));
-                    }
                 }
                 if opts.verbose {
                     for l in &rt.log {

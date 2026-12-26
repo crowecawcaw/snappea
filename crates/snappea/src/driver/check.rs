@@ -62,10 +62,6 @@ const SNAPPEA_FILES: &[&str] = &[
     crate::driver::scenario::SNAPPEA_FILE_NAME,
 ];
 
-/// The schedules `snappea check -v` keeps in `verbose.trace.json`: each takes about 100 KB
-/// of memory until the check ends.
-pub const VERBOSE_TRACE_SCHEDULES: usize = 500;
-
 /// How to check a project (upstream: `CheckerConfiguration`).
 #[derive(Debug, Clone)]
 pub struct CheckConfig {
@@ -566,7 +562,8 @@ pub(crate) fn engine_options(cfg: &CheckConfig, seed: u32) -> CheckerOptions {
         max_bugs: if cfg.style == Style::Snappea { cfg.max_bugs.max(1) } else { 1 },
         replay: None,
         record_test_name: !cfg.test_case_name.is_empty(),
-        verbose: cfg.verbose,
+        // `snappea check -v` reports more of the same search; upstream's logs every schedule
+        verbose: cfg.verbose && cfg.style == Style::Upstream,
         json_trace: true,
         xml_trace: cfg.xml_trace,
         inspection_trace: cfg.inspection_trace,
@@ -851,9 +848,6 @@ pub fn testing_process(host: &mut dyn Host, loaded: &Loaded, cfg: &CheckConfig) 
     let tc = select_test_case(host, loaded, &cfg.test_case_name)?;
     let mut opts = engine_options(cfg, seed);
     opts.branching = cfg.style == Style::Snappea;
-    if cfg.style == Style::Snappea {
-        opts.verbose_trace_schedules = VERBOSE_TRACE_SCHEDULES;
-    }
     if cfg.driver_limits {
         opts.driver_machines = Some(crate::checker::driver_facts::driver_machines(
             &loaded.analysis.program,

@@ -144,7 +144,7 @@ fn a_terminal_gets_a_status_line_that_is_cleared() {
     snappea(&mut h, &["check", "tcFlips", "--no-mutation", "--timeout", "1s"]);
     assert!(h.stderr.starts_with("\r\x1b[2KChecking tcFlips: 0 schedules, 0.0s of "), "{:?}", h.stderr);
     assert!(h.stderr.ends_with("\r\x1b[2K"), "{:?}", h.stderr);
-    // --verbose logs every schedule instead
+    // --verbose prints its own progress on stdout instead
     snappea(&mut h, &["check", "tcFlips", "--no-mutation", "--timeout", "1s", "-v"]);
     assert_eq!(h.stderr, "");
 }

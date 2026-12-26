@@ -2313,3 +2313,39 @@ fn the_documented_check_output_matches_a_run_of_the_example_model() {
         h.stdout
     );
 }
+
+/// Options that only change what a check reports must leave the search alone: with them a
+/// test case ends for the same reason, after as many schedules.
+#[test]
+fn reporting_options_do_not_change_the_search() {
+    // long enough that the search splits into parts
+    let model = "event eV: int;
+        machine Main { start state Init { entry {
+            var s: Server; var i: int;
+            s = new Server();
+            while (i < 4) { new Client(s); i = i + 1; }
+        } } }
+        machine Client { start state S { entry (s: Server) {
+            send s, eV, choose(5); send s, eV, choose(5); send s, eV, choose(5);
+        } } }
+        machine Server {
+            var log: seq[int];
+            start state R { on eV do (v: int) { log += (sizeof(log), v); assert sizeof(log) < 13, \"too many\"; } }
+        }
+        test tc [main = Main]: { Main, Client, Server };";
+    let searched = |option: Option<&str>| {
+        let mut h = host();
+        h.add_file("big.p", model);
+        let mut args = vec!["check", "big.p", "--effort", "low", "--no-mutation", "--warn", "all", "--json"];
+        args.extend(option);
+        assert_eq!(snappea(&mut h, &args), 0, "{option:?}: {} {}", h.stdout, h.stderr);
+        let json = &h.stdout[h.stdout.find("\n{\n").map_or(0, |at| at + 1)..];
+        let case = &serde_json::from_str::<serde_json::Value>(json).unwrap()["test_cases"][0];
+        (case["stopped_by"].clone(), case["schedules"].clone(), case["distinct_states"].clone())
+    };
+    let plain = searched(None);
+    assert!(plain.1.as_u64() > Some(1000), "the search must be long enough to split: {plain:?}");
+    for option in ["-v", "--inspect-trace", "--no-driver-limits"] {
+        assert_eq!(searched(Some(option)), plain, "{option}");
+    }
+}

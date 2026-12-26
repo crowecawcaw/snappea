@@ -124,7 +124,7 @@ gets the design right by reading, and its own tests then cover the rest.
   open gaps on the tied tasks. Only Haiku was tested.
 - The compat arm is snappea's engine behind upstream's command line, not upstream P.
 - The solver image has no `python3`; solvers that reach for it lose a command.
-- Hidden tests run for 10 seconds each with a fixed seed. A flaw that needs a deeper
+- Hidden tests run at the default effort with a fixed seed. A flaw that needs a deeper
   search can pass.
 
 ## Results

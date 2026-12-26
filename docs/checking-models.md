@@ -361,10 +361,11 @@ schedules on every run, for example in a nightly job, and prints the seed it pic
 `summary.seed` has it in JSON, next to `summary.effort` and `summary.version`.
 A document that quotes a schedule count needs the version too: a new version may search
 in another order.
-`-v` explores each test case in one search, not in parts, so its counts differ from a run
-without it, and a bug may be found at another schedule.
-It shows progress and statistics and uses one worker; its
-`verbose.trace.json` keeps the first 500 schedules.
+`-v` and `--inspect-trace` change what a check reports, not what it searches: the
+verdicts, bugs and schedule counts are those of a run without them. `-v` shows progress,
+statistics and driver limits. It does not log the schedules: a bug's log is in `bug.txt`,
+`snappea replay -v` logs any `.schedule`, and `--inspect-trace` keeps a sample of early
+executions in `schedules.json`.
 
 While a check runs, `snappea check` shows how far it has got on stderr. On a terminal
 that is a status line, redrawn in place and cleared when each test case ends:
@@ -375,7 +376,7 @@ Checking tcBank (2/5): 12,400 schedules, 3.1s
 
 In CI (`CI` set) the same line prints every 30 seconds, so the log shows the run is
 alive. Otherwise, as when an agent or script captures the output, nothing extra is
-printed, and with `-v` the schedule log replaces it. `--progress off` turns it off.
+printed, and with `-v` its progress lines on stdout replace it. `--progress off` turns it off.
 `--progress json` writes each update as one line of JSON on stderr, for a harness or
 agent watching a long check:
 

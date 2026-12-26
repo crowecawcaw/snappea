@@ -148,8 +148,8 @@ pub(in crate::cli) fn progress_mode(a: &Args) -> Result<ProgressMode, String> {
 }
 
 /// How progress is shown: with `auto`, a status line when stderr is a terminal, a line
-/// every 30 seconds in CI, and nothing otherwise or with `--verbose` (which logs every
-/// schedule instead).
+/// every 30 seconds in CI, and nothing otherwise or with `--verbose` (which prints its
+/// own progress).
 pub(in crate::cli) fn progress_view(a: &Args, host: &dyn Host) -> Option<ProgressView> {
     match progress_mode(a).ok()? {
         ProgressMode::Off => None,
