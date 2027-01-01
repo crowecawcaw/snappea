@@ -57,7 +57,7 @@ sha2 = { version = "0.11", optional = true }
 # The binaries allocate with mimalloc: the checker allocates and frees many small values
 # per schedule, and mimalloc's per-thread free lists reuse that memory quickly.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-mimalloc = { version = "0.1.52", default-features = false, optional = true }
+mimalloc = { version = "3.7.3", default-features = false, optional = true }
 
 [dev-dependencies]
 serde = { workspace = true, features = ["derive"] }
